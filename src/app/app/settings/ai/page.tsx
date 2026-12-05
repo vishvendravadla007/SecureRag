@@ -89,7 +89,6 @@ export default function AISettingsPage() {
             >
               {draft.requireCitations ? "Citations enforced" : "Citations optional"}
             </Badge>
-            <Badge variant="secondary">Demo data</Badge>
           </div>
         </CardContent>
       </Card>

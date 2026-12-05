@@ -1,4 +1,4 @@
-import { USE_MOCKS, request } from "./client";
+import { USE_MOCKS, request, setAccessToken } from "./client";
 import { latency } from "@/lib/mock/utils";
 import type { Organization } from "@/lib/types";
 
@@ -9,6 +9,9 @@ export interface LoginPayload {
 }
 
 export interface AuthSession {
+  /** Present on live responses; kept in memory by the API client only. */
+  accessToken?: string;
+  refreshToken?: string;
   user: {
     id: string;
     name: string;
@@ -67,7 +70,12 @@ export async function login(payload: LoginPayload): Promise<AuthSession> {
       .join(" ");
     return sessionFor(pretty || "Vishvendra Vadla", payload.email);
   }
-  return request<AuthSession>("/auth/login", { method: "POST", body: payload });
+  const session = await request<AuthSession>("/auth/login", {
+    method: "POST",
+    body: payload,
+  });
+  setAccessToken(session.accessToken ?? null);
+  return session;
 }
 
 export async function signup(payload: {
@@ -80,7 +88,12 @@ export async function signup(payload: {
     await latency(800, 1400);
     return sessionFor(payload.name, payload.email);
   }
-  return request<AuthSession>("/auth/signup", { method: "POST", body: payload });
+  const session = await request<AuthSession>("/auth/signup", {
+    method: "POST",
+    body: payload,
+  });
+  setAccessToken(session.accessToken ?? null);
+  return session;
 }
 
 export async function requestPasswordReset(email: string): Promise<{ ok: true }> {
@@ -102,9 +115,14 @@ export async function resetPassword(token: string, newPassword: string): Promise
 export async function logout(): Promise<void> {
   if (USE_MOCKS) {
     await latency(200, 400);
+    setAccessToken(null);
     return;
   }
-  await request("/auth/logout", { method: "POST" });
+  try {
+    await request("/auth/logout", { method: "POST" });
+  } finally {
+    setAccessToken(null);
+  }
 }
 
 export async function getMe(): Promise<AuthSession> {
@@ -112,10 +130,14 @@ export async function getMe(): Promise<AuthSession> {
     await latency(200, 400);
     return sessionFor("Vishvendra Vadla", "vishvendra@acmetech.io");
   }
-  const raw = (await request("/auth/me", { method: "GET" })) as {
-    user: { id: string; name: string; email: string; role: AuthSession["user"]["role"]; department: string; organizationId: string };
-    organizations?: AuthSession["organizations"];
-  };
+  // No tenant hint on bootstrap: the server picks the user's membership and
+  // the app then adopts that organization. This prevents a stale persisted
+  // organization from blocking an otherwise valid session.
+  const raw = await request<AuthSession>("/auth/me", {
+    method: "GET",
+    tenantHint: false,
+  });
+  setAccessToken(raw.accessToken ?? null);
   return {
     user: {
       id: raw.user.id,
@@ -134,5 +156,34 @@ export async function oauthSignIn(provider: "google" | "microsoft"): Promise<Aut
     await latency(700, 1200);
     return sessionFor("Vishvendra Vadla", `vishvendra@${provider === "google" ? "gmail" : "outlook"}.com`);
   }
-  return request<AuthSession>(`/auth/oauth/${provider}`, { method: "POST" });
+  const session = await request<AuthSession>(`/auth/oauth/${provider}`, { method: "POST" });
+  setAccessToken(session.accessToken ?? null);
+  return session;
+}
+
+export async function updateProfile(payload: {
+  name?: string;
+  department?: string;
+}): Promise<AuthSession> {
+  if (USE_MOCKS) {
+    await latency(250, 500);
+    return sessionFor(payload.name ?? "Vishvendra Vadla", "vishvendra@acmetech.io");
+  }
+  const session = await request<AuthSession>("/auth/profile", {
+    method: "PATCH",
+    body: payload,
+  });
+  setAccessToken(session.accessToken ?? null);
+  return session;
+}
+
+export async function changePassword(payload: {
+  currentPassword: string;
+  newPassword: string;
+}): Promise<{ ok: true }> {
+  if (USE_MOCKS) {
+    await latency(250, 500);
+    return { ok: true };
+  }
+  return request("/auth/change-password", { method: "POST", body: payload });
 }

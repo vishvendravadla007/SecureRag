@@ -164,28 +164,35 @@ async def exchange_and_load_user(settings: Settings, provider: str, code: str) -
                     status_code=400,
                 )
             info = info_resp.json()
-            email = info.get("email")
-            if not email:
-                # fetch verified primary email
-                emails_resp = await client.get(
-                    GITHUB_EMAILS_URL,
-                    headers={
-                        "Authorization": f"Bearer {access_token}",
-                        "Accept": "application/json",
-                    },
-                )
-                if emails_resp.status_code == 200:
-                    emails = emails_resp.json() or []
-                    primary = next(
+            email = None
+            verified_emails_resp = await client.get(
+                GITHUB_EMAILS_URL,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json",
+                },
+            )
+            if verified_emails_resp.status_code == 200:
+                emails = verified_emails_resp.json() or []
+                verified_emails = [e for e in emails if e.get("verified") and e.get("email")]
+                primary = next((e for e in verified_emails if e.get("primary")), None)
+                profile_email = (info.get("email") or "").lower()
+                profile_match = (
+                    next(
                         (
                             e
-                            for e in emails
-                            if e.get("primary") and e.get("verified")
+                            for e in verified_emails
+                            if str(e.get("email", "")).lower() == profile_email
                         ),
                         None,
                     )
-                    if primary:
-                        email = primary.get("email")
+                    if profile_email
+                    else None
+                )
+                fallback = verified_emails[0] if verified_emails else None
+                chosen = primary or profile_match or fallback
+                if chosen:
+                    email = chosen.get("email")
             if not email:
                 raise AppError(
                     "OAUTH_EMAIL_MISSING",
@@ -243,11 +250,15 @@ async def oauth_login(
         await db.commit()
         return await build_session(db, user, settings, tenant)
 
-    # existing user — ensure active
+    # Existing disabled/unactivated users must not bypass deactivation via OAuth.
     if not user.is_active:
-        user.is_active = True
-        user.status = "active"
-        await db.commit()
+        raise AppError("ACCOUNT_DISABLED")
     memberships = await users.memberships_with_tenants(user.id)
-    tenant = memberships[0][1] if memberships else None
+    if not memberships:
+        raise AppError(
+            "NO_MEMBERSHIP",
+            "This user does not belong to any organization yet.",
+            status_code=403,
+        )
+    tenant = memberships[0][1]
     return await build_session(db, user, settings, tenant)

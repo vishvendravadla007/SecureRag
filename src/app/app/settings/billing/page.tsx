@@ -2,7 +2,6 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { Download } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -68,11 +67,12 @@ export default function BillingSettingsPage() {
   }
 
   const saveChanges = () => {
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(draft.billingEmail)) {
+    const email = draft.billingEmail.trim();
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       toast.error("Enter a valid billing email address.");
       return;
     }
-    save.mutate(draft);
+    save.mutate({ ...draft, billingEmail: email });
   };
 
   const seatPercent = Math.min(100, Math.round((draft.seatsUsed / draft.seatsTotal) * 100));
@@ -87,14 +87,6 @@ export default function BillingSettingsPage() {
         id="plan"
         title="Current plan"
         description="Subscription status and included capacity for this organization."
-        footer={
-          <Button
-            variant="outline"
-            onClick={() => toast.info("Plan changes require a connected billing backend.")}
-          >
-            Change plan
-          </Button>
-        }
       >
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
@@ -108,7 +100,8 @@ export default function BillingSettingsPage() {
               </Badge>
             </div>
             <p className="text-sm text-muted-foreground">
-              {draft.planPrice} · Renews {formatDate(draft.renewsAt)}
+              {draft.planPrice}
+              {draft.renewsAt ? ` · Renews ${formatDate(draft.renewsAt)}` : " · Free tier"}
             </p>
           </div>
         </div>
@@ -231,7 +224,6 @@ export default function BillingSettingsPage() {
                 <TableHead>Issued</TableHead>
                 <TableHead>Amount</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead className="text-right">Receipt</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -253,18 +245,6 @@ export default function BillingSettingsPage() {
                     >
                       {invoice.status}
                     </Badge>
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      aria-label={`Download ${invoice.number}`}
-                      onClick={() =>
-                        toast.info("Receipts require a connected billing backend.")
-                      }
-                    >
-                      <Download className="h-4 w-4" />
-                    </Button>
                   </TableCell>
                 </TableRow>
               ))}

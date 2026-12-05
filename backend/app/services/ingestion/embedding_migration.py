@@ -42,7 +42,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.core.exceptions import AppError, ServiceNotConfiguredError
 from app.models import Document, DocumentChunk
-from app.services.ingestion.vector_store import MEMORY_URL, build_tenant_filter
+from app.services.ingestion.vector_store import (
+    build_tenant_filter,
+    create_qdrant_client,
+)
 from app.services.rag.base import EmbeddingService, VectorStore
 
 logger = logging.getLogger("securerag.embedding_migration")
@@ -186,16 +189,7 @@ class QdrantCollectionCatalog:
         if client is not None:
             self._client = client
             return
-        if not url:
-            raise ServiceNotConfiguredError(
-                "SERVICE_NOT_CONFIGURED", "QDRANT_URL is not configured."
-            )
-        from qdrant_client import QdrantClient  # local: optional migration path
-
-        if url == MEMORY_URL:
-            self._client = QdrantClient(location=MEMORY_URL)
-        else:
-            self._client = QdrantClient(url=url, api_key=api_key or None)
+        self._client = create_qdrant_client(url=url, api_key=api_key)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> QdrantCollectionCatalog:

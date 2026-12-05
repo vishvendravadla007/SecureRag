@@ -10,7 +10,7 @@ import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar";
 import { ThemeToggle } from "@/components/layout/theme-toggle";
 import { Notifications } from "@/components/layout/notifications";
 import { buildBreadcrumbs, pageTitle } from "@/components/layout/nav";
-import { useUIStore } from "@/stores/ui";
+import { useAuthStore, useUIStore } from "@/stores/ui";
 import { cn } from "@/lib/utils";
 
 function isMac() {
@@ -22,6 +22,11 @@ export function AppHeader() {
   const pathname = usePathname();
   const { isMobile, toggleSidebar } = useSidebar();
   const setCommandOpen = useUIStore((state) => state.setCommandPaletteOpen);
+  // Breadcrumb root follows the ACTIVE organization — never a hardcoded tenant name.
+  const organizations = useAuthStore((state) => state.organizations);
+  const activeOrgId = useUIStore((state) => state.activeOrganizationId);
+  const activeOrg = organizations.find((org) => org.id === activeOrgId) ?? organizations[0];
+  const orgRoot = activeOrg?.name ?? "Your organization";
   const crumbs = buildBreadcrumbs(pathname);
   const title = pageTitle(pathname);
   const platform = typeof navigator !== "undefined" && isMac() ? "⌘" : "Ctrl";
@@ -47,7 +52,7 @@ export function AppHeader() {
               <BreadcrumbItem>
                 <BreadcrumbLink asChild>
                   <Link href="/app/dashboard" className="text-muted-foreground">
-                    Acme Technologies
+                    {orgRoot}
                   </Link>
                 </BreadcrumbLink>
               </BreadcrumbItem>
@@ -106,8 +111,8 @@ export function AppHeader() {
 
         <ThemeToggle />
 
-        <Button variant="ghost" size="icon" aria-label="Help and documentation" asChild>
-          <Link href="/app/settings/general">
+        <Button variant="ghost" size="icon" aria-label="API documentation" asChild>
+          <Link href="/app/api-docs">
             <HelpCircle className="h-[1.15rem] w-[1.15rem]" />
           </Link>
         </Button>

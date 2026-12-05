@@ -82,6 +82,12 @@ class VectorStore(Protocol):
         """Remove every vector belonging to one document inside one tenant."""
         ...
 
+    async def set_document_collection(
+        self, *, tenant_id: str, document_id: str, collection_id: str | None
+    ) -> None:
+        """Update the collection_id payload for all vectors belonging to one document."""
+        ...
+
     async def search(
         self,
         *,

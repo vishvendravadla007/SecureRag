@@ -79,3 +79,13 @@ class TokenOut(APIModel):
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
+
+
+class ProfileUpdateIn(APIModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    department: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class ChangePasswordIn(APIModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)

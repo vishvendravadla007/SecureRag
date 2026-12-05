@@ -11,6 +11,7 @@ import {
   LogOut,
   MessageSquare,
   HelpCircle,
+  UserCog,
 } from "lucide-react";
 import { cn, initials } from "@/lib/utils";
 import { navSections } from "@/components/layout/nav";
@@ -46,25 +47,34 @@ function isActive(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(`${href}/`);
 }
 
+function useWorkspaceLogout() {
+  const router = useRouter();
+  const logout = useAuthStore((state) => state.logout);
+  const queryClient = useQueryClient();
+
+  return async () => {
+    try {
+      await endSession(); // wait so auth cookies clear before redirecting
+    } catch {
+      // best-effort: clear local session state even if network call fails
+    } finally {
+      queryClient.clear(); // drop cached user-scoped data before switching accounts
+      logout();
+      router.replace("/login");
+    }
+  };
+}
+
 export function AppSidebar() {
   const pathname = usePathname();
-  const router = useRouter();
   const { state, toggleSidebar, isMobile } = useSidebar();
-  const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
-  const logout = useAuthStore((state) => state.logout);
+  const handleLogout = useWorkspaceLogout();
   const collapsed = state === "collapsed" && !isMobile;
 
   useEffect(() => {
     useUIStore.getState().setMobileSidebarOpen(false);
   }, [pathname]);
-
-  const handleLogout = () => {
-    void endSession().catch(() => undefined); // best-effort: invalidate server session
-    queryClient.clear(); // drop cached user-scoped data before switching accounts
-    logout();
-    router.replace("/login");
-  };
 
   return (
     <Sidebar collapsible="icon" variant="inset" className="border-r">
@@ -127,14 +137,14 @@ export function AppSidebar() {
         <div className={cn("space-y-2", collapsed && "hidden")}>
           <div className="flex items-center gap-2 rounded-lg border bg-muted/40 px-2.5 py-2">
             <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary">
-              {initials(user?.name ?? "SecureRAG")}
+              {initials(user?.name ?? "Account")}
             </span>
             <span className="min-w-0 flex-1">
               <span className="block truncate text-sm font-medium leading-tight">
-                {user?.name ?? "Vishvendra Vadla"}
+                {user?.name ?? "Your account"}
               </span>
               <span className="block truncate text-xs capitalize text-muted-foreground">
-                {user?.role ?? "owner"} · {user?.department ?? "Executive"}
+                {user?.role ?? "member"} · {user?.department ?? "General"}
               </span>
             </span>
           </div>
@@ -144,7 +154,7 @@ export function AppSidebar() {
               variant="ghost"
               size="sm"
               className="h-9 flex-1 justify-start gap-2 text-muted-foreground hover:text-foreground"
-              onClick={handleLogout}
+              onClick={() => void handleLogout()}
             >
               <LogOut className="h-4 w-4" />
               Log out
@@ -181,16 +191,7 @@ export function AppSidebar() {
 
 function UserMenuButton({ collapsed }: { collapsed: boolean }) {
   const user = useAuthStore((state) => state.user);
-  const router = useRouter();
-  const logout = useAuthStore((state) => state.logout);
-  const queryClient = useQueryClient();
-
-  const handleLogout = () => {
-    void endSession().catch(() => undefined); // best-effort: invalidate server session
-    queryClient.clear(); // drop cached user-scoped data before switching accounts
-    logout();
-    router.replace("/login");
-  };
+  const handleLogout = useWorkspaceLogout();
 
   return (
     <DropdownMenu>
@@ -203,17 +204,23 @@ function UserMenuButton({ collapsed }: { collapsed: boolean }) {
             collapsed && "h-8 w-8",
           )}
         >
-          {initials(user?.name ?? "Vishvendra Vadla")}
+          {initials(user?.name ?? "Account")}
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align={collapsed ? "start" : "end"} className="w-60">
         <DropdownMenuLabel>
-          <span className="block truncate font-medium">{user?.name ?? "Vishvendra Vadla"}</span>
+          <span className="block truncate font-medium">{user?.name ?? "Your account"}</span>
           <span className="block truncate text-xs font-normal text-muted-foreground">
-            {user?.email ?? "vishvendra@acmetech.io"}
+            {user?.email ?? "Sign in to see your profile"}
           </span>
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
+        <DropdownMenuItem asChild>
+          <Link href="/app/settings/profile">
+            <UserCog className="mr-2 h-4 w-4" />
+            Profile settings
+          </Link>
+        </DropdownMenuItem>
         <DropdownMenuItem asChild>
           <Link href="/app/settings/general">
             <LayoutDashboard className="mr-2 h-4 w-4" />
@@ -233,7 +240,7 @@ function UserMenuButton({ collapsed }: { collapsed: boolean }) {
           </Link>
         </DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={handleLogout} className="text-destructive focus:text-destructive">
+        <DropdownMenuItem onClick={() => void handleLogout()} className="text-destructive focus:text-destructive">
           <LogOut className="mr-2 h-4 w-4" />
           Log out
         </DropdownMenuItem>

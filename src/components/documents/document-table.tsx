@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { MoreHorizontal, Trash2, Download, FolderInput, Archive } from "lucide-react";
+import { MoreHorizontal, Trash2, Download, FolderInput, FolderKanban, Archive } from "lucide-react";
 import {
   Table,
   TableBody,
@@ -48,6 +48,8 @@ interface DocumentTableProps {
   documents: DocumentRecord[];
   onDelete: (document: DocumentRecord) => void;
   onArchive: (document: DocumentRecord) => void;
+  onDownload: (document: DocumentRecord) => void;
+  onAssignCollection?: (document: DocumentRecord) => void;
   emptyState?: React.ReactNode;
   isPending?: boolean;
 }
@@ -56,6 +58,8 @@ export function DocumentTable({
   documents,
   onDelete,
   onArchive,
+  onDownload,
+  onAssignCollection,
   emptyState,
   isPending,
 }: DocumentTableProps) {
@@ -134,6 +138,8 @@ export function DocumentTable({
                     document={document}
                     onDelete={onDelete}
                     onArchive={onArchive}
+                    onDownload={onDownload}
+                    onAssignCollection={onAssignCollection}
                   />
                 </TableCell>
               </TableRow>
@@ -158,7 +164,13 @@ export function DocumentTable({
                 <ClassificationBadge value={document.classification} />
               </div>
             </Link>
-            <RowActions document={document} onDelete={onDelete} onArchive={onArchive} />
+            <RowActions
+              document={document}
+              onDelete={onDelete}
+              onArchive={onArchive}
+              onDownload={onDownload}
+              onAssignCollection={onAssignCollection}
+            />
           </div>
         ))}
       </div>
@@ -170,10 +182,14 @@ function RowActions({
   document,
   onDelete,
   onArchive,
+  onDownload,
+  onAssignCollection,
 }: {
   document: DocumentRecord;
   onDelete: (document: DocumentRecord) => void;
   onArchive: (document: DocumentRecord) => void;
+  onDownload: (document: DocumentRecord) => void;
+  onAssignCollection?: (document: DocumentRecord) => void;
 }) {
   return (
     <DropdownMenu>
@@ -194,10 +210,16 @@ function RowActions({
             Open details
           </Link>
         </DropdownMenuItem>
-        <DropdownMenuItem>
+        <DropdownMenuItem onClick={() => onDownload(document)}>
           <Download className="mr-2 h-4 w-4" />
           Download
         </DropdownMenuItem>
+        {onAssignCollection ? (
+          <DropdownMenuItem onClick={() => onAssignCollection(document)}>
+            <FolderKanban className="mr-2 h-4 w-4" />
+            Move to collection
+          </DropdownMenuItem>
+        ) : null}
         <DropdownMenuItem onClick={() => onArchive(document)}>
           <Archive className="mr-2 h-4 w-4" />
           Archive

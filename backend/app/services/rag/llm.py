@@ -24,9 +24,11 @@ Safety properties:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -36,9 +38,14 @@ from app.services.rag import _LLM_PROVIDERS
 from app.services.rag.base import GenerationResult, RetrievedChunk
 
 PROVIDER_NAME = "openai"
+GROQ_PROVIDER_NAME = "groq"
+DEFAULT_GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 TEMPERATURE = 0.2
 DEFAULT_MAX_TOKENS = 1024
 MAX_MODEL_LENGTH = 80
+DEFAULT_RETRY_ATTEMPTS = 2
+DEFAULT_RETRY_DELAY = 0.25
+_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 
 logger = logging.getLogger("securerag.llm")
 
@@ -46,16 +53,32 @@ logger = logging.getLogger("securerag.llm")
 class OpenAIChatProvider:
     """Implements :class:`LLMProvider` against ``{base_url}/chat/completions``."""
 
-    def __init__(self, settings: Settings, *, transport: httpx.BaseTransport | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
+        retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
+        retry_delay: float = DEFAULT_RETRY_DELAY,
+    ) -> None:
         self.model = (settings.llm_model or "").strip()
         if not self.model:
             raise ServiceNotConfiguredError(
                 "SERVICE_NOT_CONFIGURED", "LLM_MODEL is not set."
             )
         self.api_key = (settings.llm_api_key or "").strip()
+        provider_name = (settings.llm_provider or "").strip().lower()
         base_url = (settings.llm_base_url or "").strip().rstrip("/")
+        if provider_name == GROQ_PROVIDER_NAME and (
+            not base_url or base_url == DEFAULT_LLM_BASE_URL
+        ):
+            base_url = DEFAULT_GROQ_BASE_URL
         self.base_url = base_url or DEFAULT_LLM_BASE_URL
-        if not self.api_key and self.base_url == DEFAULT_LLM_BASE_URL:
+        requires_key = (
+            self.base_url == DEFAULT_LLM_BASE_URL
+            or "api.groq.com" in self.base_url.lower()
+        )
+        if not self.api_key and requires_key:
             # a key is only optional when talking to a non-default (e.g. local)
             # OpenAI-compatible server that opts out of authentication
             raise ServiceNotConfiguredError(
@@ -65,6 +88,8 @@ class OpenAIChatProvider:
             )
         self.timeout = httpx.Timeout(settings.llm_timeout_seconds)
         self._transport = transport
+        self._retry_attempts = max(1, int(retry_attempts))
+        self._retry_delay = max(0.0, float(retry_delay))
 
     async def generate(
         self,
@@ -93,27 +118,60 @@ class OpenAIChatProvider:
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
         started = time.monotonic()
-        try:
-            async with httpx.AsyncClient(
-                timeout=self.timeout, transport=self._transport
-            ) as client:
-                response = await client.post(
-                    f"{self.base_url}/chat/completions", json=body, headers=headers
-                )
-        except httpx.TimeoutException as exc:
-            logger.warning("LLM provider timed out after %.1fs", self.timeout.read or 0.0)
-            raise AppError(
-                "SERVICE_UNAVAILABLE", "The answer provider timed out. Please try again."
-            ) from exc
-        except httpx.HTTPError as exc:
-            # exception type only — never the request (it carries the key)
-            logger.warning("LLM provider request failed: %s", type(exc).__name__)
-            raise AppError(
-                "SERVICE_UNAVAILABLE",
-                "The answer provider could not be reached. Please try again.",
-            ) from exc
+        response: httpx.Response | None = None
+        host = (urlsplit(self.base_url).hostname or "").lower()
+        use_env_proxy = host not in {"localhost", "127.0.0.1", "::1"}
+        async with httpx.AsyncClient(
+            timeout=self.timeout,
+            transport=self._transport,
+            trust_env=use_env_proxy,
+        ) as client:
+            for attempt in range(1, self._retry_attempts + 1):
+                try:
+                    response = await client.post(
+                        f"{self.base_url}/chat/completions", json=body, headers=headers
+                    )
+                except httpx.TimeoutException as exc:
+                    if attempt < self._retry_attempts:
+                        await asyncio.sleep(self._retry_delay)
+                        continue
+                    logger.warning(
+                        "LLM provider timed out after %.1fs", self.timeout.read or 0.0
+                    )
+                    raise AppError(
+                        "SERVICE_UNAVAILABLE",
+                        "The answer provider timed out. Please try again.",
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    if attempt < self._retry_attempts and isinstance(
+                        exc, (httpx.ConnectError, httpx.RemoteProtocolError)
+                    ):
+                        await asyncio.sleep(self._retry_delay)
+                        continue
+                    # exception type only — never the request (it carries the key)
+                    logger.warning("LLM provider request failed: %s", type(exc).__name__)
+                    raise AppError(
+                        "SERVICE_UNAVAILABLE",
+                        "The answer provider could not be reached. Please try again.",
+                    ) from exc
+
+                if (
+                    response.status_code in _RETRYABLE_STATUS_CODES
+                    and attempt < self._retry_attempts
+                ):
+                    await asyncio.sleep(self._retry_delay_for(response))
+                    continue
+                break
+
+        assert response is not None
         latency_ms = int((time.monotonic() - started) * 1000)
 
+        if response.status_code == 429:
+            logger.warning("LLM provider rate limited request (HTTP 429)")
+            raise AppError(
+                "TOO_MANY_REQUESTS",
+                "The answer provider is temporarily rate-limited. Please try again shortly.",
+            )
         if response.status_code >= 400:
             # status code only — upstream bodies are never surfaced or logged
             logger.warning("LLM provider returned HTTP %d", response.status_code)
@@ -148,6 +206,13 @@ class OpenAIChatProvider:
         )
 
 
+    def _retry_delay_for(self, response: httpx.Response) -> float:
+        raw = response.headers.get("retry-after", "").strip()
+        if raw.isdigit():
+            return min(max(float(raw), self._retry_delay), 2.0)
+        return self._retry_delay
+
+
 def _render_user_message(question: str, context: list[RetrievedChunk]) -> str:
     """Number the passages ``[1]..[n]`` in list order and append the question."""
     if not context:
@@ -174,5 +239,12 @@ def _token_count(payload: dict[str, Any], content: str) -> int:
 
 
 _LLM_PROVIDERS.setdefault(PROVIDER_NAME, OpenAIChatProvider)
+_LLM_PROVIDERS.setdefault(GROQ_PROVIDER_NAME, OpenAIChatProvider)
 
-__all__ = ["DEFAULT_MAX_TOKENS", "PROVIDER_NAME", "OpenAIChatProvider"]
+__all__ = [
+    "DEFAULT_GROQ_BASE_URL",
+    "DEFAULT_MAX_TOKENS",
+    "GROQ_PROVIDER_NAME",
+    "PROVIDER_NAME",
+    "OpenAIChatProvider",
+]

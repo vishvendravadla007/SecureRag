@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn, formatTime, initials } from "@/lib/utils";
+import { copyToClipboard } from "@/lib/clipboard";
 import { Markdown } from "@/components/chat/markdown";
 import { CitationChip, CitationSource } from "@/components/chat/citation";
 import type { ChatMessage, Citation } from "@/lib/types";
@@ -41,10 +42,34 @@ export function Message({
   const [copied, setCopied] = React.useState(false);
 
   const copy = async () => {
-    await navigator.clipboard.writeText(message.content);
+    const ok = await copyToClipboard(message.content);
+    if (!ok) {
+      toast.error("Clipboard permission denied. Please copy manually.");
+      return;
+    }
     setCopied(true);
     toast.success("Answer copied to clipboard.");
     setTimeout(() => setCopied(false), 1600);
+  };
+
+  const share = async () => {
+    const sourcesText =
+      citations.length > 0
+        ? `\n\nSources:\n${citations
+            .map(
+              (c) =>
+                `[${c.index}] ${c.documentName} (p. ${c.pageNumber}${
+                  c.collectionName ? `, ${c.collectionName}` : ""
+                })`,
+            )
+            .join("\n")}`
+        : "";
+    const ok = await copyToClipboard(`${message.content}${sourcesText}`);
+    if (!ok) {
+      toast.error("Clipboard permission denied. Please copy manually.");
+      return;
+    }
+    toast.success("Answer with citations copied to clipboard.");
   };
 
   if (message.role === "user") {
@@ -150,10 +175,7 @@ export function Message({
             >
               <ThumbsDown className="h-3.5 w-3.5" />
             </ActionButton>
-            <ActionButton
-              label="Share"
-              onClick={() => toast.success("Secure share link copied.")}
-            >
+            <ActionButton label="Copy with sources" onClick={() => void share()}>
               <Share2 className="h-3.5 w-3.5" />
             </ActionButton>
           </div>

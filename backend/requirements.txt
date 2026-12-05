@@ -16,7 +16,12 @@ qdrant-client>=1.12
 pypdf>=5.0
 python-docx>=1.1
 
-# Optional S3-compatible object storage (STORAGE_PROVIDER=s3):
+# S3-compatible object storage (STORAGE_PROVIDER=s3): Backblaze B2,
+# Cloudflare R2, MinIO or AWS S3. The adapter imports boto3 lazily, so the
+# package is only required when object storage is actually enabled.
+boto3>=1.36
+
+# Optional S3-only install (kept for existing deployment scripts):
 #   pip install -r requirements-s3.txt
 
 # Optional local models for EMBEDDING_PROVIDER=fastembed and

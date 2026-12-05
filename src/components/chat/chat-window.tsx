@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import {
   Eraser,
@@ -24,18 +25,31 @@ import { ConversationList } from "@/components/chat/conversation-list";
 import { Message, StreamingIndicator } from "@/components/chat/message";
 import { MessageInput } from "@/components/chat/message-input";
 import { SourcePreview } from "@/components/chat/source-preview";
+import { UploadDialog } from "@/components/documents/upload-dialog";
 import {
   createConversation,
+  getConversation,
   streamAnswer,
   submitFeedback,
 } from "@/lib/api/chat";
-import { ApiError } from "@/lib/api/client";
-import { useCollections, useConversations, useDeleteConversation } from "@/lib/queries";
+import { ApiError, USE_MOCKS } from "@/lib/api/client";
+import {
+  useCollections,
+  useConversations,
+  useDeleteConversation,
+  useDocument,
+} from "@/lib/queries";
 import { suggestedQuestions as mockSuggestedQuestions } from "@/lib/mock/conversations";
-import { USE_MOCKS } from "@/lib/api/client";
-import type { ChatMessage, Citation, Conversation } from "@/lib/types";
+import type { ChatMessage, Citation, Collection, Conversation } from "@/lib/types";
 
-const suggestedQuestions = USE_MOCKS ? mockSuggestedQuestions : [];
+const defaultStarterQuestions = [
+  "Summarize the key policies in our knowledge base",
+  "What security or compliance controls are documented?",
+  "Which procedures apply to onboarding and access reviews?",
+  "What incident response steps are defined?",
+];
+
+const suggestedQuestions = USE_MOCKS ? mockSuggestedQuestions : defaultStarterQuestions;
 
 const followUps: Record<string, string[]> = {
   default: [
@@ -58,27 +72,56 @@ function newId(prefix: string) {
 }
 
 export function ChatWindow() {
+  const searchParams = useSearchParams();
+  const collectionParam = searchParams.get("collection");
+  const documentParam = searchParams.get("document");
+
   const conversationsQuery = useConversations();
   const collections = useCollections();
+  const focusedDocument = useDocument(documentParam ?? "");
   const deleteConversation = useDeleteConversation();
 
   const [conversations, setConversations] = React.useState<Conversation[] | null>(null);
   const [activeId, setActiveId] = React.useState<string | null>(null);
-  const [collectionId, setCollectionId] = React.useState("all");
+  const [collectionId, setCollectionId] = React.useState(collectionParam || "all");
   const [input, setInput] = React.useState("");
   const [generating, setGenerating] = React.useState(false);
   const [activeCitation, setActiveCitation] = React.useState<Citation | null>(null);
   const [mobileListOpen, setMobileListOpen] = React.useState(false);
+  const [uploadOpen, setUploadOpen] = React.useState(false);
 
   const abortRef = React.useRef<AbortController | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
+    if (collectionParam) {
+      setCollectionId(collectionParam);
+      setActiveId(null);
+    }
+  }, [collectionParam]);
+
+  React.useEffect(() => {
+    if (documentParam && focusedDocument.data) {
+      if (focusedDocument.data.collectionId) {
+        setCollectionId(focusedDocument.data.collectionId);
+      }
+      setActiveId(null);
+      setInput((current) =>
+        current.trim()
+          ? current
+          : `Summarize the key points and obligations in ${focusedDocument.data.name}.`,
+      );
+    }
+  }, [documentParam, focusedDocument.data]);
+
+  React.useEffect(() => {
     if (conversations === null && conversationsQuery.data) {
       setConversations(conversationsQuery.data);
-      setActiveId(conversationsQuery.data[0]?.id ?? null);
+      if (!collectionParam && !documentParam) {
+        setActiveId(conversationsQuery.data[0]?.id ?? null);
+      }
     }
-  }, [conversations, conversationsQuery.data]);
+  }, [conversations, conversationsQuery.data, collectionParam, documentParam]);
 
   React.useEffect(() => {
     const el = scrollRef.current;
@@ -240,8 +283,29 @@ export function ChatWindow() {
 
   const handleFeedback = (messageId: string, feedback: "up" | "down") => {
     if (activeId) patchMessage(activeId, messageId, { feedback });
-    void submitFeedback(messageId, feedback);
-    toast.success(feedback === "up" ? "Thanks for the feedback." : "Feedback recorded.");
+    void submitFeedback(messageId, feedback)
+      .then(() => {
+        toast.success(feedback === "up" ? "Thanks for the feedback." : "Feedback recorded.");
+      })
+      .catch((error) => {
+        toast.error(error instanceof Error ? error.message : "Could not save feedback.");
+      });
+  };
+
+  const selectConversation = async (id: string) => {
+    setActiveId(id);
+    setMobileListOpen(false);
+    const local = conversations?.find((item) => item.id === id);
+    if (local) {
+      setCollectionId(local.collectionId ?? "all");
+    }
+    try {
+      const fresh = await getConversation(id);
+      patchConversation(id, () => fresh);
+      setCollectionId(fresh.collectionId ?? "all");
+    } catch {
+      // keep locally cached messages if transient fetch fails
+    }
   };
 
   const startNewConversation = () => {
@@ -264,10 +328,7 @@ export function ChatWindow() {
     <ConversationList
       conversations={conversations ?? []}
       activeId={activeId}
-      onSelect={(id) => {
-        setActiveId(id);
-        setMobileListOpen(false);
-      }}
+      onSelect={(id) => void selectConversation(id)}
       onNew={startNewConversation}
       onDelete={removeConversation}
     />
@@ -364,7 +425,10 @@ export function ChatWindow() {
                 <Skeleton className="h-28 w-full" />
               </div>
             ) : messages.length === 0 ? (
-              <EmptyChat onPick={(question) => void send(question)} />
+              <EmptyChat
+                collections={collections.data ?? []}
+                onPick={(question) => void send(question)}
+              />
             ) : (
               messages.map((message) => (
                 <Message
@@ -404,6 +468,7 @@ export function ChatWindow() {
               onChange={setInput}
               onSubmit={() => void send(input)}
               onStop={stop}
+              onAttach={() => setUploadOpen(true)}
               generating={generating}
               disabled={conversations === null}
             />
@@ -416,11 +481,30 @@ export function ChatWindow() {
       </section>
 
       <SourcePreview citation={activeCitation} onOpenChange={(open) => !open && setActiveCitation(null)} />
+      <UploadDialog
+        open={uploadOpen}
+        onOpenChange={setUploadOpen}
+        onUploaded={() => void collections.refetch()}
+      />
     </div>
   );
 }
 
-function EmptyChat({ onPick }: { onPick: (question: string) => void }) {
+function EmptyChat({
+  collections,
+  onPick,
+}: {
+  collections: Collection[];
+  onPick: (question: string) => void;
+}) {
+  const starters =
+    collections.length > 0 && !USE_MOCKS
+      ? [
+          `What are the key topics covered in ${collections[0].name}?`,
+          ...defaultStarterQuestions.slice(0, 3),
+        ]
+      : suggestedQuestions;
+
   return (
     <div className="flex flex-col items-center justify-center py-16 text-center animate-fade-in">
       <span className="mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10 text-primary">
@@ -433,7 +517,7 @@ function EmptyChat({ onPick }: { onPick: (question: string) => void }) {
       </p>
 
       <div className="mt-6 grid w-full max-w-lg gap-2 sm:grid-cols-2">
-        {suggestedQuestions.map((question) => (
+        {starters.map((question) => (
           <button
             key={question}
             type="button"

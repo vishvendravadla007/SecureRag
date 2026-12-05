@@ -139,6 +139,7 @@ async def get_notifications(tenant: CurrentTenant, db: DbSession) -> SettingsNot
     "/notifications",
     response_model=SettingsNotifications,
     summary="Save notification settings",
+    dependencies=[Depends(require_role(Role.ADMIN))],
 )
 async def save_notifications(
     payload: SettingsNotifications,

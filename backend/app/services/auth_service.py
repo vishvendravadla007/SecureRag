@@ -32,8 +32,10 @@ from app.models import Membership, Tenant, User
 from app.repositories import TenantRepository, UserRepository
 from app.schemas.auth import (
     AcceptInviteIn,
+    ChangePasswordIn,
     LoginIn,
     OrganizationOut,
+    ProfileUpdateIn,
     RegisterIn,
     SessionOut,
     SessionUser,
@@ -375,6 +377,64 @@ async def reset_password(
     user.password_reset_token_hash = None
     user.password_reset_expires_at = None
     user.last_login_at = datetime.now(UTC)
+    await db.commit()
+
+
+async def update_profile(
+    db: AsyncSession,
+    settings: Settings,
+    user: User,
+    tenant: Tenant,
+    payload: ProfileUpdateIn,
+    *,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> SessionOut:
+    changed: dict[str, str] = {}
+    if payload.name is not None and payload.name.strip():
+        user.name = payload.name.strip()
+        changed["name"] = user.name
+    if payload.department is not None and payload.department.strip():
+        user.department = payload.department.strip()
+        changed["department"] = user.department
+    if changed:
+        await AuditService(db).log(
+            user=user,
+            tenant=tenant,
+            action="USER_UPDATED",
+            resource_type="user",
+            resource_id=user.id,
+            resource_label=user.email,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata=changed,
+        )
+        await db.commit()
+    return await build_session(db, user, settings, tenant)
+
+
+async def change_password(
+    db: AsyncSession,
+    user: User,
+    tenant: Tenant,
+    payload: ChangePasswordIn,
+    *,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> None:
+    if not verify_password(user.password_hash, payload.current_password):
+        raise AppError("INVALID_CREDENTIALS", "Current password is incorrect.", status_code=400)
+    user.password_hash = hash_password(payload.new_password)
+    await AuditService(db).log(
+        user=user,
+        tenant=tenant,
+        action="PASSWORD_CHANGED",
+        resource_type="user",
+        resource_id=user.id,
+        resource_label=user.email,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
     await db.commit()
 
 

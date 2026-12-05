@@ -4,7 +4,7 @@ import { BadgeCheck, CircleAlert, CircleDashed, CircleCheck } from "lucide-react
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
-import { securityOverview } from "@/lib/mock/settings";
+import { useSecuritySettings } from "@/lib/queries";
 import type { SecurityStatusItem } from "@/lib/types";
 
 const statusConfig: Record<
@@ -32,7 +32,48 @@ const statusConfig: Record<
 };
 
 export function SecurityOverview() {
-  const attention = securityOverview.filter((item) => item.status === "attention").length;
+  const { data } = useSecuritySettings();
+
+  const items: SecurityStatusItem[] = [
+    {
+      label: "Tenant isolation",
+      status: "active",
+      detail: "Server-derived membership & Qdrant payload filters",
+    },
+    {
+      label: "Audit trail",
+      status: "active",
+      detail: "Auth, upload, download, query, and key events logged",
+    },
+    {
+      label: "Session timeout",
+      status: "active",
+      detail: data ? `${data.sessionTimeoutMinutes} min idle policy` : "Configured per workspace",
+    },
+    {
+      label: "Password policy",
+      status: data && data.minPasswordLength >= 10 ? "active" : "attention",
+      detail: data
+        ? `Min ${data.minPasswordLength} chars${data.requireUppercase ? " · uppercase" : ""}${
+            data.requireNumber ? " · number" : ""
+          }`
+        : "Argon2id hashing enforced",
+    },
+    {
+      label: "MFA enforcement",
+      status: data?.mfaRequired ? "active" : "attention",
+      detail: data?.mfaRequired ? "Required for all members" : "Optional for members",
+    },
+    {
+      label: "IP allowlist",
+      status: data?.ipAllowlistEnabled ? "active" : "inactive",
+      detail: data?.ipAllowlistEnabled
+        ? `${data.ipAllowlist.length} CIDR range(s) active`
+        : "Open to authenticated sessions",
+    },
+  ];
+
+  const attention = items.filter((item) => item.status === "attention").length;
 
   return (
     <Card className="gap-0 py-0 shadow-[0_1px_2px_rgba(0,0,0,0.03)]">
@@ -43,7 +84,7 @@ export function SecurityOverview() {
             Security Overview
           </CardTitle>
           <CardDescription>
-            Posture of the controls that protect tenant data in this workspace
+            Live posture of the controls that protect tenant data in this workspace
           </CardDescription>
         </div>
         <Badge
@@ -59,7 +100,7 @@ export function SecurityOverview() {
       </CardHeader>
       <CardContent>
         <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-          {securityOverview.map((item) => {
+          {items.map((item) => {
             const config = statusConfig[item.status];
             return (
               <li
@@ -77,14 +118,6 @@ export function SecurityOverview() {
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <p className="text-sm font-medium">{item.label}</p>
-                    {item.demo ? (
-                      <Badge
-                        variant="outline"
-                        className="border-dashed text-[10px] text-muted-foreground"
-                      >
-                        Demo data
-                      </Badge>
-                    ) : null}
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">{item.detail}</p>
                   <p

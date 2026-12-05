@@ -144,8 +144,45 @@ class FileDocumentProcessor:
                 "DOCUMENT_UNREADABLE",
                 "The DOCX file could not be read. It may be corrupted.",
             ) from exc
-        paragraphs = [paragraph.text for paragraph in document.paragraphs]
-        return [(1, "\n\n".join(paragraphs))]
+        # Walk the body in document order so paragraphs and tables keep their
+        # relative position. ``document.paragraphs`` alone silently drops
+        # table-only documents (and all table content).
+        return [(1, "\n\n".join(self._docx_blocks(document)))]
+
+    def _docx_blocks(self, document) -> list[str]:
+        from docx.oxml.ns import qn
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
+
+        blocks: list[str] = []
+        for child in document.element.body.iterchildren():
+            if child.tag == qn("w:p"):
+                text = Paragraph(child, document).text
+            elif child.tag == qn("w:tbl"):
+                text = self._docx_table_text(Table(child, document))
+            else:
+                continue
+            if text.strip():
+                blocks.append(text)
+        return blocks
+
+    @staticmethod
+    def _docx_table_text(table) -> str:
+        """Flatten a table into pipe-separated rows (merged cells once)."""
+        rows: list[str] = []
+        for row in table.rows:
+            cells: list[str] = []
+            seen: set[int] = set()
+            for cell in row.cells:
+                marker = id(cell._tc)
+                if marker in seen:  # horizontally merged cell
+                    continue
+                seen.add(marker)
+                text = re.sub(r"\s+", " ", cell.text).strip()
+                cells.append(text)
+            if any(cells):
+                rows.append(" | ".join(cells))
+        return "\n".join(rows)
 
 
 __all__ = [

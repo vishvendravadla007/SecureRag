@@ -29,7 +29,7 @@ from app.services.rag import _LLM_PROVIDERS
 from app.services.rag.answer import build_citations
 from app.services.rag.base import GenerationResult, RetrievedChunk
 from app.services.rag.llm import OpenAIChatProvider
-from tests.conftest import auth, create_collection, create_document
+from tests.conftest import auth, create_collection, create_document, make_client, register
 
 TEST_JWT = "test-secret-key-not-for-production"
 FAKE_KEY = "sk-test-key-not-real"
@@ -988,3 +988,198 @@ def test_answer_without_markers_or_context_yields_no_citations() -> None:
     assert build_citations("A source-free answer.", context, {}) == []
     # markers with an empty context can never resolve to a citation
     assert build_citations("Source [1] with empty context.", [], {}) == []
+
+
+async def test_conversation_with_malformed_collection_id_is_422(app, actor_factory):
+    client, session = await actor_factory(name="Ada", email="ada@example.com", org="Acme")
+    response = await client.post(
+        "/chat/conversations",
+        json={"title": "Bad scope", "collectionId": "not-a-uuid"},
+        headers=auth(session),
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+# ------------------------------------------- Groq-compatible provider hardening
+def test_groq_provider_defaults_endpoint_and_requires_api_key() -> None:
+    with pytest.raises(ServiceNotConfiguredError) as excinfo:
+        OpenAIChatProvider(
+            Settings(
+                _env_file=None,
+                database_url="sqlite+aiosqlite:///:memory:",
+                llm_provider="groq",
+                llm_model="llama-3.1-8b-instant",
+                llm_api_key="",
+            )
+        )
+    assert excinfo.value.status_code == 501
+    assert "LLM_API_KEY" in excinfo.value.message
+
+    with pytest.raises(ServiceNotConfiguredError):
+        OpenAIChatProvider(
+            Settings(
+                _env_file=None,
+                database_url="sqlite+aiosqlite:///:memory:",
+                llm_provider="openai",
+                llm_base_url="https://api.groq.com/openai/v1",
+                llm_model="llama-3.1-8b-instant",
+                llm_api_key="",
+            )
+        )
+
+    configured = OpenAIChatProvider(
+        Settings(
+            _env_file=None,
+            database_url="sqlite+aiosqlite:///:memory:",
+            llm_provider="groq",
+            llm_model="llama-3.1-8b-instant",
+            llm_api_key=FAKE_KEY,
+        )
+    )
+    assert configured.base_url == "https://api.groq.com/openai/v1"
+
+
+async def test_provider_retries_429_and_maps_exhausted_rate_limit_to_429() -> None:
+    attempts = {"count": 0}
+
+    def retry_then_ok(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(429, headers={"retry-after": "0"}, json={"error": "burst"})
+        return httpx.Response(
+            200,
+            json={
+                "model": "llama-3.1-8b-instant",
+                "choices": [{"message": {"content": "Recovered after rate limit. [1]"}}],
+                "usage": {"total_tokens": 18},
+            },
+        )
+
+    provider = OpenAIChatProvider(
+        provider_settings(llm_provider="groq", llm_model="llama-3.1-8b-instant"),
+        transport=httpx.MockTransport(retry_then_ok),
+        retry_attempts=2,
+        retry_delay=0.0,
+    )
+    result = await provider.generate(system="s", prompt="q", context=[])
+    assert attempts["count"] == 2
+    assert result.content == "Recovered after rate limit. [1]"
+
+    def always_429(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429, json={"error": {"message": "secret-org-quota-detail"}}
+        )
+
+    exhausted = OpenAIChatProvider(
+        provider_settings(llm_provider="groq", llm_model="llama-3.1-8b-instant"),
+        transport=httpx.MockTransport(always_429),
+        retry_attempts=2,
+        retry_delay=0.0,
+    )
+    with pytest.raises(AppError) as excinfo:
+        await exhausted.generate(system="s", prompt="q", context=[])
+    assert excinfo.value.code == "TOO_MANY_REQUESTS"
+    assert excinfo.value.status_code == 429
+    assert "secret-org-quota-detail" not in excinfo.value.message
+
+
+async def test_full_end_to_end_rag_chat_pipeline_hybrid_citations_and_isolation(
+    tmp_path, actor_factory, monkeypatch
+):
+    application = create_app(
+        Settings(
+            _env_file=None,
+            app_env="test",
+            jwt_secret_key=TEST_JWT,
+            database_url="sqlite+aiosqlite:///:memory:",
+            qdrant_url=":memory:",
+            storage_dir=str(tmp_path / "uploads"),
+            retrieval_mode="hybrid",
+            embedding_provider="hashing",
+            embedding_dim=384,
+            reranker_provider="heuristic",
+            llm_provider="openai",
+            llm_base_url="https://api.groq.com/openai/v1",
+            llm_model="llama-3.1-8b-instant",
+            llm_api_key=FAKE_KEY,
+        )
+    )
+    await create_all(application.state.engine)
+    try:
+        from app.services.rag import get_llm_provider as _  # noqa: F401
+        from app.services.rag.llm import OpenAIChatProvider as RealProvider
+
+        captured_prompts: list[str] = []
+
+        def groq_transport(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            captured_prompts.append(body["messages"][1]["content"])
+            return httpx.Response(
+                200,
+                json={
+                    "model": "llama-3.1-8b-instant",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "Annual leave allowance is 22 days [1] "
+                                    "(ignoring ungrounded [99])."
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"total_tokens": 55},
+                },
+            )
+
+        monkeypatch.setitem(
+            _LLM_PROVIDERS,
+            "openai",
+            lambda settings: RealProvider(
+                settings,
+                transport=httpx.MockTransport(groq_transport),
+                retry_attempts=1,
+            ),
+        )
+
+        async with make_client(application) as client_a:
+            session_a = await register(
+                client_a, name="Alice", email="alice-e2e@acme.com", org="Acme E2E"
+            )
+            col_a = await create_collection(client_a, session_a, name="HR Handbook")
+            doc_a = await upload(
+                client_a,
+                session_a,
+                collection_id=col_a["id"],
+                filename="leave-policy.txt",
+                content=b"Full-time staff receive 22 days of paid annual leave.",
+            )
+
+            async with make_client(application) as client_b:
+                session_b = await register(
+                    client_b, name="Bob", email="bob-e2e@globex.com", org="Globex E2E"
+                )
+                col_b = await create_collection(client_b, session_b, name="Secret")
+                await upload(
+                    client_b,
+                    session_b,
+                    collection_id=col_b["id"],
+                    filename="globex-leave.txt",
+                    content=b"Globex staff receive 99 days of paid annual leave.",
+                )
+
+            convo = await create_conversation(client_a, session_a, collectionId=col_a["id"])
+            res = await ask(client_a, session_a, convo["id"], "How many annual leave days?")
+            assert res.status_code == 201, res.text
+            answer = res.json()
+            assert "22 days" in answer["content"]
+            assert len(answer["citations"]) == 1
+            assert answer["citations"][0]["index"] == 1
+            assert answer["citations"][0]["documentId"] == doc_a["id"]
+            assert answer["citations"][0]["collectionName"] == "HR Handbook"
+            assert "99 days" not in captured_prompts[0]
+            assert "Globex" not in captured_prompts[0]
+    finally:
+        await drop_all(application.state.engine)
+        await application.state.engine.dispose()

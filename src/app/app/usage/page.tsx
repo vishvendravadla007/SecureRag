@@ -32,6 +32,7 @@ import { ModelUsage } from "@/components/usage/model-usage";
 import { ErrorState } from "@/components/common/error-state";
 import { ChartSkeleton } from "@/components/common/skeletons";
 import { useUsage } from "@/lib/queries";
+import { saveCsv } from "@/lib/download";
 import { cn, formatDate, formatNumber, formatCompactNumber, formatPercent } from "@/lib/utils";
 import type { TimeRange } from "@/lib/types";
 
@@ -57,6 +58,36 @@ export default function UsagePage() {
 
   const data = usage.data;
 
+  const exportReport = () => {
+    if (!data) {
+      toast.info("Usage metrics are still loading.");
+      return;
+    }
+    saveCsv(`usage-${choice}-${new Date().toISOString().slice(0, 10)}.csv`, [
+      ["Metric", "Value"],
+      ["Range", choice],
+      ["AI queries", data.totalQueries],
+      ["Tokens consumed", data.tokensConsumed],
+      ["Average latency (ms)", data.averageLatencyMs],
+      ["API requests", data.apiRequests],
+      ["Documents processed", data.documentsProcessed],
+      ["Storage used (GB)", data.storageUsedGb],
+      ["Storage quota (GB)", data.storageQuotaGb],
+      [],
+      ["Date", "Queries", "Successful", "Failed", "Tokens", "Avg latency (ms)", "Storage (GB)"],
+      ...data.series.map((point) => [
+        point.date,
+        point.queries,
+        point.successful,
+        point.failed,
+        point.tokens,
+        point.latencyMs,
+        point.storageGb,
+      ]),
+    ]);
+    toast.success("Usage report downloaded.");
+  };
+
   return (
     <div className="mx-auto w-full max-w-[1500px] space-y-6 p-4 sm:p-6 lg:p-8">
       <PageHeader
@@ -65,7 +96,8 @@ export default function UsagePage() {
         actions={
           <Button
             variant="outline"
-            onClick={() => toast.success("Usage report queued. You'll receive an email.")}
+            onClick={exportReport}
+            disabled={usage.isPending || !data}
           >
             <Download className="mr-2 h-4 w-4" />
             Export report
@@ -142,9 +174,6 @@ export default function UsagePage() {
                 : choice === "30d"
                   ? "Last 30 days"
                   : "Last 90 days"}
-          </Badge>
-          <Badge variant="secondary" className="gap-1.5">
-            Demo data
           </Badge>
         </div>
       </div>
@@ -273,8 +302,8 @@ export default function UsagePage() {
           </Card>
 
           <p className="text-xs text-muted-foreground">
-            Aggregates shown are illustrative demo data until the billing metrics service is
-            connected. Quota alerts trigger at {formatPercent(80)} of your storage limit.
+            Aggregates are calculated from the analytics API for the selected window. Quota alerts
+            trigger at {formatPercent(80)} of your storage limit.
           </p>
         </>
       )}

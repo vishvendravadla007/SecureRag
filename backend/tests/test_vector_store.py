@@ -9,12 +9,18 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from httpx import Headers
+from qdrant_client import models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app.services.ingestion.embeddings import HashingEmbeddingProvider
 from app.services.ingestion.vector_store import (
+    PAYLOAD_INDEX_FIELDS,
     QdrantVectorStore,
     VectorDimensionMismatchError,
+    VectorDistanceMismatchError,
     build_tenant_filter,
+    create_qdrant_client,
 )
 
 DIMENSION = 32
@@ -67,6 +73,69 @@ async def test_upsert_then_search_returns_own_chunks(store, embedder):
     assert results[0].document_id == "doc-a"
     assert "acme secret roadmap" in results[0].text
     assert results[0].page_number == 1
+
+
+async def test_indexing_requests_tenant_scope_payload_indexes(store, embedder, monkeypatch):
+    created: list[str] = []
+    original = store._client.create_payload_index
+
+    def record(**kwargs):
+        created.append(kwargs["field_name"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(store._client, "create_payload_index", record)
+    await index(store, embedder, "tenant-a", "doc-a", ["indexed text"])
+    assert set(created) == set(PAYLOAD_INDEX_FIELDS)
+
+    # the per-process guard means a second upsert does not repeat the work
+    created.clear()
+    await index(store, embedder, "tenant-a", "doc-b", ["more text"])
+    assert created == []
+
+
+def test_payload_indexes_skip_fields_already_indexed(store):
+    """An existing collection only receives the indexes it is missing."""
+
+    class _Info:
+        payload_schema = {"tenant_id": object(), "collection_id": object()}
+
+    class _Client:
+        def __init__(self):
+            self.created: list[str] = []
+
+        def get_collection(self, name):
+            return _Info()
+
+        def create_payload_index(self, **kwargs):
+            self.created.append(kwargs["field_name"])
+
+    client = _Client()
+    store._client = client
+    store._ensure_payload_indexes()
+    assert client.created == ["document_id"]
+
+
+async def test_existing_collection_gets_indexes_without_recreation(embedder, monkeypatch):
+    """Startup against a pre-existing collection is additive only."""
+    store = QdrantVectorStore(url=":memory:", collection="existing_chunks")
+    store._client.create_collection(
+        collection_name="existing_chunks",
+        vectors_config=models.VectorParams(size=DIMENSION, distance=models.Distance.COSINE),
+    )
+    created: list[str] = []
+    original = store._client.create_payload_index
+
+    def record(**kwargs):
+        created.append(kwargs["field_name"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(store._client, "create_payload_index", record)
+    await index(store, embedder, "tenant-a", "doc-a", ["existing content"])
+
+    info = store._client.get_collection("existing_chunks")
+    assert info.config.params.vectors.size == DIMENSION
+    assert set(created) == set(PAYLOAD_INDEX_FIELDS)
+    assert store._client.count(collection_name="existing_chunks", exact=True).count == 1
 
 
 async def test_search_before_anything_indexed_is_empty(store, embedder):
@@ -213,3 +282,143 @@ def test_build_tenant_filter_supports_extra_constraints():
     )
     keys = [getattr(condition, "key", None) for condition in query_filter.must]
     assert keys == ["tenant_id", "collection_id", "classification"]
+
+
+def test_settings_and_vector_store_normalize_cloud_paste_artifacts():
+    from app.core.config import Settings
+
+    s = Settings(
+        database_url="sqlite+aiosqlite:///:memory:",
+        qdrant_url='QDRANT_URL="example.cloud.qdrant.io:6333/"',
+        qdrant_api_key='  "test-key-value"  ',
+        llm_api_key="LLM_API_KEY='gsk_example_123'",
+        llm_base_url="https://api.groq.com/openai/v1/",
+    )
+    assert s.qdrant_url == "https://example.cloud.qdrant.io:6333"
+    assert s.qdrant_api_key == "test-key-value"
+    assert s.llm_api_key == "gsk_example_123"
+    assert s.llm_base_url == "https://api.groq.com/openai/v1"
+
+    store = QdrantVectorStore(
+        url=' "example.cloud.qdrant.io:6333/" ',
+        api_key=" 'k1' ",
+        collection=" securerag ",
+        timeout=20.0,
+    )
+    assert store.collection_name == "securerag"
+
+
+def test_qdrant_client_initialization_uses_https_timeout_and_api_key_header():
+    client = create_qdrant_client(
+        url='  "cluster.example.cloud.qdrant.io:6333/"  ',
+        api_key='  "qdrant-secret-token"  ',
+        timeout=15.0,
+    )
+    try:
+        assert client.init_options["url"] == "https://cluster.example.cloud.qdrant.io:6333"
+        assert client.init_options["timeout"] == 15
+        assert client.init_options["prefer_grpc"] is False
+        assert client.init_options["check_compatibility"] is False
+        assert client._client.rest_uri == "https://cluster.example.cloud.qdrant.io:6333"
+        openapi_client = client._client.http
+        assert openapi_client.client._client.headers.get("api-key") == "qdrant-secret-token"
+    finally:
+        client.close()
+
+
+def test_health_check_retries_transient_error_but_not_invalid_credentials():
+    attempts = {"count": 0}
+
+    class FlakyClient:
+        def get_collections(self):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise ConnectionError("transient reset")
+            return {"collections": []}
+
+    store = QdrantVectorStore(
+        url=":memory:", collection="qa_retry", retry_attempts=2, retry_delay=0.0
+    )
+    store._client = FlakyClient()
+    store.check_health()
+    assert attempts["count"] == 2
+
+    auth_attempts = {"count": 0}
+
+    class UnauthorizedClient:
+        def get_collections(self):
+            auth_attempts["count"] += 1
+            raise UnexpectedResponse(
+                status_code=401,
+                reason_phrase="Unauthorized",
+                content=b"Invalid API key: qdrant-secret-token",
+                headers=Headers(),
+            )
+
+    store._client = UnauthorizedClient()
+    with pytest.raises(UnexpectedResponse) as excinfo:
+        store.check_health()
+    assert excinfo.value.status_code == 401
+    assert auth_attempts["count"] == 1
+
+
+async def test_existing_non_cosine_collection_is_rejected_without_modification(embedder):
+    store = QdrantVectorStore(url=":memory:", collection="qa_euclid_collection")
+    store._client.create_collection(
+        collection_name="qa_euclid_collection",
+        vectors_config=models.VectorParams(size=DIMENSION, distance=models.Distance.EUCLID),
+    )
+
+    with pytest.raises(VectorDistanceMismatchError) as excinfo:
+        await index(store, embedder, "tenant-a", "doc-a", ["do not write to euclid"])
+    assert excinfo.value.status_code == 503
+    assert store._client.count(collection_name="qa_euclid_collection", exact=True).count == 0
+
+
+async def test_isolated_384_dim_cosine_insert_retrieve_and_payload_filters():
+    collection_name = f"qa_isolated_{uuid.uuid4().hex[:8]}"
+    store = QdrantVectorStore(url=":memory:", collection=collection_name)
+    embedder = HashingEmbeddingProvider(dimension=384)
+    vectors = await embedder.embed_documents(
+        ["quarterly budget report confidential", "quarterly budget report public"]
+    )
+    payloads = [
+        {
+            **payload(
+                tenant_id="tenant-a",
+                document_id="doc-conf",
+                collection_id="col-finance",
+                text="quarterly budget report confidential",
+            ),
+            "classification": "confidential",
+        },
+        {
+            **payload(
+                tenant_id="tenant-a",
+                document_id="doc-pub",
+                collection_id="col-finance",
+                text="quarterly budget report public",
+            ),
+            "classification": "public",
+        },
+    ]
+    await store.upsert_chunks(vectors=vectors, payloads=payloads, vector_size=384)
+
+    info = store._client.get_collection(collection_name)
+    assert info.config.params.vectors.size == 384
+    assert info.config.params.vectors.distance == models.Distance.COSINE
+
+    query = await embedder.embed_query("quarterly budget report")
+    by_doc = await store.search(
+        vector=query, tenant_id="tenant-a", document_ids=["doc-conf"], top_k=5
+    )
+    assert [r.document_id for r in by_doc] == ["doc-conf"]
+
+    by_extra = await store.search(
+        vector=query,
+        tenant_id="tenant-a",
+        collection_id="col-finance",
+        extra_filter={"classification": "public"},
+        top_k=5,
+    )
+    assert [r.document_id for r in by_extra] == ["doc-pub"]

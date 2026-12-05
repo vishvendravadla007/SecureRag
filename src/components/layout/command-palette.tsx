@@ -24,6 +24,8 @@ const quickLinks: SearchResult[] = [
   { id: "q4", title: "Collections", subtitle: "Organise knowledge", type: "page", href: "/app/collections" },
   { id: "q5", title: "Users", subtitle: "Team directory", type: "page", href: "/app/users" },
   { id: "q6", title: "Usage", subtitle: "Analytics", type: "page", href: "/app/usage" },
+  { id: "q7", title: "Profile Settings", subtitle: "Account & password", type: "setting", href: "/app/settings/profile" },
+  { id: "q8", title: "API Documentation", subtitle: "REST API reference", type: "page", href: "/app/api-docs" },
 ];
 
 const iconForType = {
@@ -97,7 +99,10 @@ export function CommandPalette() {
   const filteredQuickLinks = useMemo(() => {
     if (!query.trim()) return quickLinks;
     const q = query.toLowerCase();
-    return quickLinks.filter((item) => item.title.toLowerCase().includes(q));
+    return quickLinks.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q),
+    );
   }, [query]);
 
   const navigate = (href: string) => {
@@ -118,7 +123,7 @@ export function CommandPalette() {
           {searching ? "Searching…" : "No results found."}
         </CommandEmpty>
 
-        {!query.trim() ? (
+        {filteredQuickLinks.length > 0 ? (
           <CommandGroup heading="Quick navigation">
             {filteredQuickLinks.map((item) => (
               <CommandItem

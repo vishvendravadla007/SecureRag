@@ -11,10 +11,16 @@ from app.core.dependencies import (
     CurrentTenant,
     CurrentUser,
     DbSession,
+    VectorStoreDep,
     client_context,
     require_permission,
 )
-from app.schemas.collection import CollectionCreateIn, CollectionOut, CollectionUpdateIn
+from app.schemas.collection import (
+    AssignDocumentsIn,
+    CollectionCreateIn,
+    CollectionOut,
+    CollectionUpdateIn,
+)
 from app.services.collection_service import CollectionService
 
 collections_router = APIRouter(prefix="/collections", tags=["Collections"])
@@ -88,6 +94,34 @@ async def update_collection(
     )
 
 
+@collections_router.post(
+    "/{collection_id}/documents",
+    response_model=CollectionOut,
+    summary="Assign documents to a collection",
+    dependencies=[Depends(require_permission("manage_collections"))],
+)
+async def assign_collection_documents(
+    collection_id: UUID,
+    payload: AssignDocumentsIn,
+    request: Request,
+    tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
+    db: DbSession,
+    vector_store: VectorStoreDep,
+) -> CollectionOut:
+    ip_address, user_agent = client_context(request)
+    return await CollectionService(db, vector_store=vector_store).assign_documents(
+        tenant=tenant,
+        user=user,
+        role=membership.role,
+        collection_id=collection_id,
+        payload=payload,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+
 @collections_router.delete(
     "/{collection_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -100,9 +134,10 @@ async def delete_collection(
     user: CurrentUser,
     membership: CurrentMembership,
     db: DbSession,
+    vector_store: VectorStoreDep,
 ) -> Response:
     ip_address, user_agent = client_context(request)
-    await CollectionService(db).delete_collection(
+    await CollectionService(db, vector_store=vector_store).delete_collection(
         tenant=tenant,
         user=user,
         role=membership.role,

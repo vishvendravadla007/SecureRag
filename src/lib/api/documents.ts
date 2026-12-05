@@ -1,8 +1,8 @@
-import { USE_MOCKS, request, uploadRequest } from "./client";
+import { USE_MOCKS, request, requestBlob, uploadRequest } from "./client";
 import { documents as mockDocuments, documentPages, fallbackPages } from "@/lib/mock/documents";
 import { latency } from "@/lib/mock/utils";
 import { isValidUuid } from "@/lib/upload-workflow";
-import type { Classification, DocumentRecord, DocumentStatus, FileType } from "@/lib/types";
+import type { AuditEvent, Classification, DocumentRecord, DocumentStatus, FileType } from "@/lib/types";
 
 export interface DocumentFilters {
   search?: string;
@@ -183,4 +183,60 @@ export async function updateDocumentPermissions(
     return { id, scope, targets };
   }
   return request(`/documents/${id}/permissions`, { method: "PUT", body: { scope, targets } });
+}
+
+export interface DocumentPermissionPolicy {
+  id: string;
+  scope: "everyone" | "members" | "roles" | "users";
+  targets: string[];
+}
+
+export async function getDocumentPermissions(id: string): Promise<DocumentPermissionPolicy> {
+  if (USE_MOCKS) {
+    await latency(250, 500);
+    return { id, scope: "members", targets: [] };
+  }
+  return request<DocumentPermissionPolicy>(`/documents/${id}/permissions`);
+}
+
+/**
+ * Fetch the stored bytes through the authenticated API. The backend checks
+ * tenant scope and document visibility before streaming, and records an audit
+ * event. Metadata-only documents (no uploaded file) correctly reject with a
+ * 404 instead of producing a placeholder file.
+ */
+export async function downloadDocument(id: string): Promise<Blob> {
+  if (USE_MOCKS) {
+    await latency(300, 600);
+    const doc = mockDocuments.find((item) => item.id === id);
+    if (!doc) throw new Error("Document not found");
+    return new Blob([`${doc.name}\n\nDemo mode: no stored file bytes are available.`], {
+      type: "text/plain",
+    });
+  }
+  return requestBlob(`/documents/${id}/download`);
+}
+
+export async function getDocumentActivity(id: string): Promise<AuditEvent[]> {
+  if (USE_MOCKS) {
+    await latency(200, 400);
+    return [];
+  }
+  return request<AuditEvent[]>(`/documents/${id}/activity`);
+}
+
+export async function reingestDocumentFile(
+  id: string,
+  file: File,
+  onProgress?: (fraction: number) => void,
+): Promise<DocumentRecord> {
+  if (USE_MOCKS) {
+    await latency(500, 900);
+    const doc = mockDocuments.find((item) => item.id === id);
+    if (!doc) throw new Error("Document not found");
+    return { ...doc, status: "ready", updatedAt: new Date().toISOString() };
+  }
+  const formData = new FormData();
+  formData.append("file", file, file.name);
+  return uploadRequest<DocumentRecord>(`/documents/${id}/content`, formData, { onProgress });
 }

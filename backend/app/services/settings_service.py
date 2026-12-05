@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import uuid
 from typing import TypeVar
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import NotFoundError
+from app.core.identifiers import parse_uuid
 from app.core.permissions import Role
 from app.models import Tenant, User
 from app.repositories import DocumentRepository, UserRepository
@@ -79,7 +79,10 @@ class SettingsService:
                 from app.repositories import CollectionRepository
 
                 collection = await CollectionRepository(self.db).get(
-                    tenant.id, uuid.UUID(general.default_collection_id)
+                    tenant.id,
+                    parse_uuid(
+                        general.default_collection_id, field="defaultCollectionId"
+                    ),
                 )
                 if collection is None:
                     raise NotFoundError("COLLECTION_NOT_FOUND")

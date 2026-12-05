@@ -13,7 +13,6 @@ import {
 import type { TooltipProps } from "recharts";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Badge } from "@/components/ui/badge";
 import { useActivitySeries } from "@/lib/queries";
 import { ChartSkeleton } from "@/components/common/skeletons";
 import { ErrorState } from "@/components/common/error-state";
@@ -74,9 +73,6 @@ export function QueryActivityChart() {
           </CardDescription>
         </div>
         <div className="flex items-center gap-2">
-          <Badge variant="outline" className="hidden text-muted-foreground sm:inline-flex">
-            Demo data
-          </Badge>
           <Tabs value={range} onValueChange={(value) => setRange(value as TimeRange)}>
             <TabsList className="h-8">
               <TabsTrigger value="7d" className="text-xs">

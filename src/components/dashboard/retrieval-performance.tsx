@@ -1,7 +1,5 @@
 import { Activity, FileCheck2, Target, XCircle } from "lucide-react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
-import { DEMO_NOTICE } from "@/lib/mock/utils";
 import { formatNumber } from "@/lib/utils";
 import type { RetrievalPerformance } from "@/lib/types";
 
@@ -44,9 +42,6 @@ export function RetrievalPerformanceGrid({ data }: { data: RetrievalPerformance 
           <CardTitle className="text-base font-semibold">Retrieval performance</CardTitle>
           <CardDescription>Quality signals from the last 7 days</CardDescription>
         </div>
-        <Badge variant="outline" className="text-muted-foreground">
-          {DEMO_NOTICE}
-        </Badge>
       </CardHeader>
       <CardContent className="grid gap-3 sm:grid-cols-2">
         {metrics.map((metric) => (

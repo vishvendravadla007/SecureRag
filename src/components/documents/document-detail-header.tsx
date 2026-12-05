@@ -1,5 +1,6 @@
 "use client";
 
+import * as React from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { ArrowLeft, Download, MessageSquareQuote, Trash2 } from "lucide-react";
@@ -9,12 +10,29 @@ import { Skeleton } from "@/components/common/skeletons";
 import { ErrorState } from "@/components/common/error-state";
 import { DocumentStatusBadge, ClassificationBadge } from "@/components/common/status-badge";
 import { useDocument, useDeleteDocument } from "@/lib/queries";
+import { downloadDocument } from "@/lib/api/documents";
+import { saveBlob } from "@/lib/download";
 import { formatBytes, formatDate, formatNumber, timeAgo } from "@/lib/utils";
 
 export function DocumentDetailHeader({ id }: { id: string }) {
   const router = useRouter();
   const { data, isPending, isError, refetch } = useDocument(id);
   const deleteDocument = useDeleteDocument();
+  const [isDownloading, setIsDownloading] = React.useState(false);
+
+  const handleDownload = async () => {
+    if (!data) return;
+    setIsDownloading(true);
+    try {
+      const blob = await downloadDocument(data.id);
+      saveBlob(blob, data.name);
+      toast.success("Download started.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Download failed.");
+    } finally {
+      setIsDownloading(false);
+    }
+  };
 
   if (isPending) {
     return (
@@ -76,9 +94,9 @@ export function DocumentDetailHeader({ id }: { id: string }) {
         </div>
 
         <div className="flex shrink-0 flex-wrap gap-2">
-          <Button variant="outline" onClick={() => toast.success("Download started.")}>
+          <Button variant="outline" onClick={() => void handleDownload()} disabled={isDownloading}>
             <Download className="mr-2 h-4 w-4" />
-            Download
+            {isDownloading ? "Downloading…" : "Download"}
           </Button>
           <Button onClick={() => router.push(`/app/chat?document=${data.id}`)}>
             <MessageSquareQuote className="mr-2 h-4 w-4" />

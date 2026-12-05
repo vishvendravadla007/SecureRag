@@ -49,6 +49,24 @@ def minimal_docx(paragraphs: list[str]) -> bytes:
     return buffer.getvalue()
 
 
+def minimal_docx_blocks(blocks: list[str | list[list[str]]]) -> bytes:
+    """A real .docx with paragraphs and tables in the given order."""
+    import docx
+
+    document = docx.Document()
+    for block in blocks:
+        if isinstance(block, str):
+            document.add_paragraph(block)
+            continue
+        table = document.add_table(rows=len(block), cols=len(block[0]))
+        for row_index, row in enumerate(block):
+            for column_index, value in enumerate(row):
+                table.cell(row_index, column_index).text = value
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
 def word_blob(count: int, prefix: str = "item") -> str:
     """Deterministic word stream used for chunking tests."""
     return " ".join(f"{prefix}{index}" for index in range(count))

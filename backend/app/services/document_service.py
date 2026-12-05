@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError, NotFoundError
+from app.core.identifiers import parse_uuid
 from app.core.permissions import Role, role_at_least
 from app.models import (
     Collection,
@@ -29,7 +30,8 @@ from app.models import (
     Tenant,
     User,
 )
-from app.repositories import CollectionRepository, DocumentRepository
+from app.repositories import AuditRepository, CollectionRepository, DocumentRepository
+from app.schemas.audit import AuditEventOut
 from app.schemas.document import (
     DocumentCreateIn,
     DocumentOut,
@@ -201,6 +203,79 @@ class DocumentService:
             raise NotFoundError("DOCUMENT_NOT_FOUND")
         return document, owner, collection, self._serialize(document, owner, collection)
 
+    async def get_permissions(
+        self,
+        *,
+        tenant: Tenant,
+        user: User,
+        role: Role,
+        document_id: uuid.UUID,
+    ) -> DocumentPermissionsOut:
+        row = await self.repository.get(tenant.id, document_id)
+        if row is None:
+            raise NotFoundError("DOCUMENT_NOT_FOUND")
+        document, _, _ = row
+        grants = await self._permissions(document.id)
+        if not self._can_view(role, user.id, document, grants):
+            raise NotFoundError("DOCUMENT_NOT_FOUND")
+
+        role_targets = [
+            Role.from_value(grant.role).value.lower()
+            for grant in grants
+            if grant.role
+        ]
+        user_targets = [str(grant.user_id) for grant in grants if grant.user_id]
+        if role_targets:
+            return DocumentPermissionsOut(
+                id=str(document.id), scope="roles", targets=role_targets
+            )
+        if user_targets:
+            return DocumentPermissionsOut(
+                id=str(document.id), scope="users", targets=user_targets
+            )
+        if any(grant.user_id is None and grant.role is None for grant in grants):
+            # "everyone" and "members" share the same tenant-wide grant model
+            return DocumentPermissionsOut(id=str(document.id), scope="members", targets=[])
+        return DocumentPermissionsOut(id=str(document.id), scope="users", targets=[])
+
+    async def download_document(
+        self,
+        *,
+        tenant: Tenant,
+        user: User,
+        role: Role,
+        document_id: uuid.UUID,
+        ip_address: str | None,
+        user_agent: str | None,
+    ) -> tuple[Document, bytes]:
+        row = await self.repository.get(tenant.id, document_id)
+        if row is None:
+            raise NotFoundError("DOCUMENT_NOT_FOUND")
+        document, _, _ = row
+        if not self._can_view(role, user.id, document, await self._permissions(document.id)):
+            raise NotFoundError("DOCUMENT_NOT_FOUND")
+        if not document.storage_path:
+            raise AppError(
+                "DOCUMENT_CONTENT_UNAVAILABLE",
+                "No file content is stored for this document.",
+                status_code=404,
+            )
+
+        content = await self.storage.read(document.storage_path)
+        await self.audit.log(
+            user=user,
+            tenant=tenant,
+            action="DOCUMENT_DOWNLOAD",
+            resource_type="document",
+            resource_id=document.id,
+            resource_label=document.name,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata={"size_bytes": len(content)},
+        )
+        await self.db.commit()
+        return document, content
+
     # ---------------------------------------------------------------- commands
     async def create_document(
         self,
@@ -212,7 +287,7 @@ class DocumentService:
         user_agent: str | None,
     ) -> DocumentOut:
         collection = await CollectionRepository(self.db).get(
-            tenant.id, uuid.UUID(payload.collection_id)
+            tenant.id, parse_uuid(payload.collection_id, field="collectionId")
         )
         if collection is None:
             raise NotFoundError("COLLECTION_NOT_FOUND")
@@ -272,7 +347,9 @@ class DocumentService:
         """Create a document from raw file bytes and index it into the vector store."""
         self._validate_content(file_name, content, content_type)
 
-        collection = await CollectionRepository(self.db).get(tenant.id, uuid.UUID(collection_id))
+        collection = await CollectionRepository(self.db).get(
+            tenant.id, parse_uuid(collection_id, field="collectionId")
+        )
         if collection is None:
             raise NotFoundError("COLLECTION_NOT_FOUND")
 
@@ -301,7 +378,7 @@ class DocumentService:
             self.db.add(DocumentPermission(document_id=document.id))
 
         document.storage_path = await self._store_file(
-            tenant.id, document, file_name, content
+            tenant.id, document, file_name, content, content_type=content_type
         )
 
         await self.audit.log(
@@ -371,7 +448,7 @@ class DocumentService:
         document.file_size = len(content)
         document.status = "processing"
         document.storage_path = await self._store_file(
-            tenant.id, document, file_name, content
+            tenant.id, document, file_name, content, content_type=content_type
         )
 
         await self.audit.log(
@@ -510,7 +587,13 @@ class DocumentService:
         return "restricted"
 
     async def _store_file(
-        self, tenant_id: uuid.UUID, document: Document, file_name: str, content: bytes
+        self,
+        tenant_id: uuid.UUID,
+        document: Document,
+        file_name: str,
+        content: bytes,
+        *,
+        content_type: str | None = None,
     ) -> str | None:
         """Persist raw bytes under a server-generated tenant-scoped key.
 
@@ -524,6 +607,7 @@ class DocumentService:
                 document_id=document.id,
                 file_name=file_name,
                 content=content,
+                content_type=content_type,
             )
         except StorageError:
             logger.warning("Could not persist upload for document %s", document.id)
@@ -580,13 +664,28 @@ class DocumentService:
             document.status = payload.status
         if payload.collection_id is not None:
             target = await CollectionRepository(self.db).get(
-                tenant.id, uuid.UUID(payload.collection_id)
+                tenant.id, parse_uuid(payload.collection_id, field="collectionId")
             )
             if target is None:
                 raise NotFoundError("COLLECTION_NOT_FOUND")
             changed["collection"] = target.name
             document.collection_id = target.id
             collection = target
+            from sqlalchemy import update as sql_update
+
+            await self.vector_store.set_document_collection(
+                tenant_id=str(tenant.id),
+                document_id=str(document.id),
+                collection_id=str(target.id),
+            )
+            await self.db.execute(
+                sql_update(DocumentChunk)
+                .where(
+                    DocumentChunk.tenant_id == tenant.id,
+                    DocumentChunk.document_id == document.id,
+                )
+                .values(collection_id=target.id)
+            )
 
         await self.audit.log(
             user=user,
@@ -676,20 +775,16 @@ class DocumentService:
 
         targets = payload.targets
         normalized_roles: list[str] = []
+        parsed_users: set[uuid.UUID] = set()
         if payload.scope == "roles":
             normalized_roles = [Role.from_value(target).value for target in targets]
         elif payload.scope == "users":
             if targets:
-                try:
-                    parsed = {uuid.UUID(target) for target in targets}
-                except ValueError as exc:
-                    raise AppError(
-                        "VALIDATION_ERROR",
-                        "Invalid user id in targets.",
-                        status_code=422,
-                    ) from exc
+                parsed_users = {
+                    parse_uuid(target, field="targets") for target in targets
+                }
                 members = await self._member_ids(tenant.id)
-                if not parsed.issubset(members):
+                if not parsed_users.issubset(members):
                     raise AppError(
                         "VALIDATION_ERROR",
                         "All targets must be members of this organization.",
@@ -708,9 +803,9 @@ class DocumentService:
             for normalized in normalized_roles:
                 self.db.add(DocumentPermission(document_id=document.id, role=normalized))
         else:  # users
-            for target in targets:
+            for target in parsed_users:
                 self.db.add(
-                    DocumentPermission(document_id=document.id, user_id=uuid.UUID(target))
+                    DocumentPermission(document_id=document.id, user_id=target)
                 )
 
         await self.audit.log(
@@ -786,6 +881,38 @@ class DocumentService:
                 paragraphs=[],
             )
             for index in range(1, page_count + 1)
+        ]
+
+    async def document_activity(
+        self,
+        *,
+        tenant: Tenant,
+        user: User,
+        role: Role,
+        document_id: uuid.UUID,
+        limit: int = 50,
+    ) -> list[AuditEventOut]:
+        document, _, _, _ = await self.get_document(
+            tenant=tenant, user=user, role=role, document_id=document_id
+        )
+        rows, _ = await AuditRepository(self.db).list(
+            tenant.id, resource=str(document.id), limit=limit
+        )
+        return [
+            AuditEventOut(
+                id=str(entry.id),
+                timestamp=entry.created_at,
+                user=actor.name if actor else "System",
+                user_email=actor.email if actor else "",
+                action=entry.action,
+                resource=entry.resource_label or "",
+                resource_type=entry.resource_type,
+                ip_address=entry.ip_address or "",
+                status=entry.status,  # type: ignore[arg-type]
+                user_agent=entry.user_agent or "",
+                metadata=entry.metadata_ or {},
+            )
+            for entry, actor in rows
         ]
 
     async def _member_ids(self, tenant_id: uuid.UUID) -> set[uuid.UUID]:

@@ -3,7 +3,7 @@
 import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Bell, Bot, CreditCard, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Bell, Bot, CreditCard, ShieldCheck, SlidersHorizontal, UserCog } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { PageHeader } from "@/components/common/page-header";
 import { cn } from "@/lib/utils";
@@ -21,6 +21,12 @@ const settingsNav: SettingsNavItem[] = [
     href: "/app/settings/general",
     icon: SlidersHorizontal,
     hint: "Organization profile and defaults",
+  },
+  {
+    label: "Profile",
+    href: "/app/settings/profile",
+    icon: UserCog,
+    hint: "Your name, department and password",
   },
   {
     label: "Security",

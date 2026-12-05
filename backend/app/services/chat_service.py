@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.exceptions import AppError, NotFoundError, ServiceNotConfiguredError
+from app.core.identifiers import parse_uuid
 from app.models import Collection, Conversation, Message, Tenant, User
 from app.repositories import CollectionRepository, ConversationRepository
 from app.schemas.chat import (
@@ -33,6 +34,7 @@ from app.services.audit_service import AuditService
 from app.services.rag import get_llm_provider, get_retriever
 from app.services.rag.answer import SYSTEM_PROMPT, bound_context, build_citations
 from app.services.rag.base import RetrievedChunk, VectorStore
+from app.services.settings_service import SettingsService
 
 logger = logging.getLogger("securerag.chat")
 
@@ -110,7 +112,7 @@ class ChatService:
         collection_id = None
         if payload.collection_id:
             collection = await CollectionRepository(self.db).get(
-                tenant.id, uuid.UUID(payload.collection_id)
+                tenant.id, parse_uuid(payload.collection_id, field="collectionId")
             )
             if collection is None:
                 raise NotFoundError("COLLECTION_NOT_FOUND")
@@ -239,27 +241,33 @@ class ChatService:
         # answers 501 without doing any retrieval or upstream work
         provider = get_llm_provider(self.settings)
 
+        ai_settings = await SettingsService(self.db).get_section(tenant=tenant, section="ai")
         retriever = get_retriever(
             self.settings, db=self.db, vector_store=self.vector_store
         )
+        if not ai_settings.reranking_enabled and hasattr(retriever, "reranker"):
+            retriever.reranker = None
         collection_ids = (
             [str(conversation.collection_id)] if conversation.collection_id else None
         )
+        top_k = min(max(int(ai_settings.retrieval_top_k or CHAT_TOP_K), 1), 20)
         chunks = await retriever.retrieve(
             query=question,
             tenant_id=str(tenant.id),
             user_id=str(user.id),
             collection_ids=collection_ids,
-            top_k=CHAT_TOP_K,
+            top_k=top_k,
         )
         context = bound_context(chunks)
         collection_names = await self._collection_names(tenant, context)
+        max_tokens = min(max(int(ai_settings.max_response_tokens or 1024), 64), 8192)
 
         try:
             result = await provider.generate(
                 system=SYSTEM_PROMPT,
                 prompt=question,
                 context=context,
+                max_tokens=max_tokens,
             )
         except AppError:
             raise  # SERVICE_NOT_CONFIGURED / SERVICE_UNAVAILABLE keep their status
@@ -269,6 +277,10 @@ class ChatService:
 
         content = (result.content or "").strip()
         if not content:
+            # A thinking model can consume its whole token budget on reasoning
+            # and return HTTP 200 with empty content. Log it so operators can
+            # distinguish this from a transport failure.
+            logger.warning("LLM provider returned an empty answer")
             raise AppError(
                 "SERVICE_UNAVAILABLE", "The answer provider returned an empty response."
             )

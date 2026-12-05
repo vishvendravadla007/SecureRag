@@ -24,13 +24,16 @@ class StatCardOut(APIModel):
 
 
 class StorageCardOut(APIModel):
-    value: int
-    quota: int
+    value: float
+    quota: float
     label: str
 
 
 class DashboardStatsOut(APIModel):
     documents: StatCardOut
+    processed_documents: StatCardOut
+    failed_documents: StatCardOut
+    collections: StatCardOut
     users: StatCardOut
     queries: StatCardOut
     storage: StorageCardOut

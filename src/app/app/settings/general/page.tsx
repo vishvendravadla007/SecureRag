@@ -18,15 +18,9 @@ import {
 } from "@/components/ui/select";
 import { FieldRow, SettingsSection } from "@/components/settings/settings-section";
 import { useCollections, useGeneralSettings, useSaveGeneralSettings } from "@/lib/queries";
+import { generalSettingsSchema } from "@/lib/validators/settings-general";
 
-const schema = z.object({
-  organizationName: z.string().min(2, "Organization name is required"),
-  description: z.string().max(280, "Keep the description under 280 characters"),
-  defaultCollectionId: z.string().min(1, "Pick a default collection"),
-  supportEmail: z.email("Enter a valid email address"),
-});
-
-type FormValues = z.infer<typeof schema>;
+type FormValues = z.infer<typeof generalSettingsSchema>;
 
 export default function GeneralSettingsPage() {
   const current = useGeneralSettings();
@@ -34,7 +28,7 @@ export default function GeneralSettingsPage() {
   const save = useSaveGeneralSettings();
 
   const form = useForm<FormValues>({
-    resolver: zodResolver(schema),
+    resolver: zodResolver(generalSettingsSchema),
     values: current.data,
     defaultValues: {
       organizationName: "",
@@ -60,6 +54,16 @@ export default function GeneralSettingsPage() {
         <Button variant="outline" size="sm" onClick={() => void current.refetch()}>
           Try again
         </Button>
+      </div>
+    );
+  }
+
+  if (current.isPending || !current.data) {
+    return (
+      <div className="space-y-4">
+        {Array.from({ length: 2 }).map((_, index) => (
+          <div key={index} className="h-56 animate-pulse rounded-xl border bg-muted/40" />
+        ))}
       </div>
     );
   }
@@ -104,6 +108,7 @@ export default function GeneralSettingsPage() {
             id="org-description"
             rows={3}
             placeholder="What this workspace is used for…"
+            maxLength={280}
             {...register("description")}
           />
           <div className="flex justify-between gap-3">
@@ -154,7 +159,7 @@ export default function GeneralSettingsPage() {
           hint="New conversations start against this collection."
           control={
             <Select
-              value={watch("defaultCollectionId")}
+              value={watch("defaultCollectionId") || undefined}
               onValueChange={(value) =>
                 setValue("defaultCollectionId", value, { shouldDirty: true, shouldValidate: true })
               }

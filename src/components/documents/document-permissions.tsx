@@ -5,22 +5,23 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useUpdateDocumentPermissions } from "@/lib/queries";
+import { Badge } from "@/components/ui/badge";
+import {
+  useDocumentPermissions,
+  useUpdateDocumentPermissions,
+  useUsers,
+} from "@/lib/queries";
+import { useAuthStore } from "@/stores/ui";
 import { roleLabels } from "@/lib/mock/users";
 import type { Role } from "@/lib/types";
 
-type Scope = "everyone" | "members" | "roles" | "users";
+type Scope = "members" | "roles" | "users";
 
 const scopes: { value: Scope; label: string; description: string }[] = [
   {
-    value: "everyone",
-    label: "Everyone",
-    description: "Any authenticated user in this organization can read this document.",
-  },
-  {
     value: "members",
     label: "Organization members",
-    description: "Only active members of the current organization.",
+    description: "Every active member of this organization can read this document.",
   },
   {
     value: "roles",
@@ -34,20 +35,30 @@ const scopes: { value: Scope; label: string; description: string }[] = [
   },
 ];
 
-const roleOptions: Role[] = ["owner", "admin", "manager", "member", "viewer"];
-
-const userOptions = [
-  { id: "usr_sarah", name: "Sarah Johnson" },
-  { id: "usr_alex", name: "Alex Morgan" },
-  { id: "usr_daniel", name: "Daniel Smith" },
-  { id: "usr_priya", name: "Priya Nair" },
-];
+const roleOptions: Role[] = ["admin", "manager", "member", "viewer"];
 
 export function DocumentPermissions({ documentId }: { documentId: string }) {
-  const [scope, setScope] = React.useState<Scope>("members");
-  const [roles, setRoles] = React.useState<Role[]>(["admin", "manager"]);
-  const [users, setUsers] = React.useState<string[]>([]);
+  const policy = useDocumentPermissions(documentId);
+  const users = useUsers();
   const mutation = useUpdateDocumentPermissions();
+  const currentRole = useAuthStore((state) => state.user?.role);
+  const canManage =
+    currentRole === "owner" || currentRole === "admin" || currentRole === "manager";
+
+  const [scope, setScope] = React.useState<Scope>("members");
+  const [roles, setRoles] = React.useState<Role[]>([]);
+  const [selectedUsers, setSelectedUsers] = React.useState<string[]>([]);
+  const [loadedPolicy, setLoadedPolicy] = React.useState<string | null>(null);
+
+  React.useEffect(() => {
+    const data = policy.data;
+    if (!data) return;
+    // Hydrate the form once per fetched policy (including after a save).
+    setScope(data.scope === "roles" || data.scope === "users" ? data.scope : "members");
+    setRoles(data.scope === "roles" ? (data.targets as Role[]) : []);
+    setSelectedUsers(data.scope === "users" ? data.targets : []);
+    setLoadedPolicy(JSON.stringify(data));
+  }, [policy.data]);
 
   const toggle = <T,>(list: T[], value: T): T[] =>
     list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
@@ -56,9 +67,44 @@ export function DocumentPermissions({ documentId }: { documentId: string }) {
     mutation.mutate({
       id: documentId,
       scope,
-      targets: scope === "roles" ? roles : scope === "users" ? users : [],
+      targets: scope === "roles" ? roles : scope === "users" ? selectedUsers : [],
     });
   };
+
+  const selectableUsers = (users.data ?? []).filter((user) => user.status !== "disabled");
+  const missingSelection =
+    (scope === "roles" && roles.length === 0) ||
+    (scope === "users" && selectedUsers.length === 0);
+
+  if (policy.isError) {
+    return (
+      <p className="text-sm text-muted-foreground" role="alert">
+        We couldn&apos;t load this document&apos;s access policy. Refresh the page and try again.
+      </p>
+    );
+  }
+
+  if (policy.isPending || !loadedPolicy) {
+    return <div className="h-40 animate-pulse rounded-lg border bg-muted/40" />;
+  }
+
+  if (!canManage) {
+    return (
+      <div className="space-y-3 text-sm">
+        <p className="text-muted-foreground">
+          Only owners, admins and managers can change document access. The current policy is shown
+          below.
+        </p>
+        <Badge variant="secondary" className="font-normal">
+          {scope === "members"
+            ? "All organization members"
+            : scope === "roles"
+              ? `Roles: ${roles.map((role) => roleLabels[role]).join(", ") || "none"}`
+              : `${selectedUsers.length} named user(s)`}
+        </Badge>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -66,7 +112,8 @@ export function DocumentPermissions({ documentId }: { documentId: string }) {
         <div>
           <h3 className="text-sm font-semibold">Who can access this document?</h3>
           <p className="mt-1 text-sm text-muted-foreground">
-            Permissions are enforced by the backend; this UI only reflects the current policy.
+            The backend enforces this policy for search and chat. Saving replaces the current
+            grants and is recorded in the audit log.
           </p>
         </div>
 
@@ -115,27 +162,53 @@ export function DocumentPermissions({ documentId }: { documentId: string }) {
       {scope === "users" ? (
         <div className="space-y-2.5 rounded-lg border p-4">
           <Label className="text-sm font-semibold">Users with access</Label>
-          <div className="grid gap-2.5 sm:grid-cols-2">
-            {userOptions.map((user) => (
-              <label key={user.id} className="flex items-center gap-2.5 text-sm">
-                <Checkbox
-                  checked={users.includes(user.id)}
-                  onCheckedChange={() => setUsers((current) => toggle(current, user.id))}
-                />
-                <span>{user.name}</span>
-              </label>
-            ))}
-          </div>
+          {users.isPending ? (
+            <p className="text-sm text-muted-foreground">Loading organization members…</p>
+          ) : users.isError ? (
+            <p className="text-sm text-destructive" role="alert">
+              Couldn&apos;t load organization members.
+            </p>
+          ) : selectableUsers.length === 0 ? (
+            <p className="text-sm text-muted-foreground">No active members found.</p>
+          ) : (
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              {selectableUsers.map((user) => (
+                <label key={user.id} className="flex items-center gap-2.5 text-sm">
+                  <Checkbox
+                    checked={selectedUsers.includes(user.id)}
+                    onCheckedChange={() =>
+                      setSelectedUsers((current) => toggle(current, user.id))
+                    }
+                  />
+                  <span className="min-w-0">
+                    <span className="block truncate">{user.name}</span>
+                    <span className="block truncate text-xs text-muted-foreground">
+                      {user.email}
+                    </span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
         </div>
       ) : null}
 
-      <div className="flex items-center gap-3">
-        <Button onClick={save} disabled={mutation.isPending}>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button
+          onClick={save}
+          disabled={mutation.isPending || missingSelection || users.isPending}
+        >
           {mutation.isPending ? "Saving…" : "Save permissions"}
         </Button>
-        <p className="text-xs text-muted-foreground">
-          Changes are written to the audit log immediately.
-        </p>
+        {missingSelection ? (
+          <p className="text-xs text-warning" role="status">
+            Select at least one {scope === "roles" ? "role" : "user"} before saving.
+          </p>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            Changes take effect for the next search or chat request.
+          </p>
+        )}
       </div>
     </div>
   );

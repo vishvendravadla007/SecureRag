@@ -95,6 +95,25 @@ STORAGE_SECRET_ACCESS_KEY=<r2-secret-key>
 
 Keep the bucket private. Verify the R2 free allowance and billing controls before enabling usage.
 
+## Backblaze B2
+
+B2 exposes an S3-compatible endpoint. Configure:
+
+```text
+STORAGE_PROVIDER=s3
+STORAGE_BUCKET=your-private-bucket
+STORAGE_ENDPOINT_URL=https://s3.<region>.backblazeb2.com
+STORAGE_REGION=<region, e.g. us-west-004>
+STORAGE_ACCESS_KEY_ID=<b2-key-id>
+STORAGE_SECRET_ACCESS_KEY=<b2-application-key>
+```
+
+The adapter upgrades a bare host to `https://`, signs with SigV4, uses
+path-style addressing for custom endpoints, and disables botocore's default
+CRC32 request checksums (`request_checksum_calculation=when_required`) because
+B2 rejects the `x-amz-checksum-crc32` header. Keep the bucket private and do
+not enable B2 (or any paid storage) without explicit approval.
+
 ## Groq LLM
 
 Use the OpenAI-compatible endpoint:

@@ -40,8 +40,14 @@ export function OrganizationSwitcher({ collapsed = false }: { collapsed?: boolea
   if (!active) return null;
 
   const select = (id: string) => {
+    if (id === active.id) {
+      setOpen(false);
+      return;
+    }
     setActiveOrganization(id);
     setOpen(false);
+    // Reload so /auth/me and every tenant-scoped query use the new organization.
+    window.location.reload();
   };
 
   if (collapsed) {

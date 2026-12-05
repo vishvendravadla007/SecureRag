@@ -16,10 +16,18 @@ class CollectionOut(APIModel):
     name: str
     description: str = ""
     document_count: int = 0
+    ready_count: int = 0
+    processing_count: int = 0
+    failed_count: int = 0
+    storage_bytes: int = 0
     owner: str = ""
     updated_at: UTCDateTime
     visibility: VisibilityLiteral = "everyone"
     color: str = "#6366f1"
+
+
+class AssignDocumentsIn(APIModel):
+    document_ids: list[str] = Field(min_length=1, max_length=100)
 
 
 class CollectionCreateIn(APIModel):

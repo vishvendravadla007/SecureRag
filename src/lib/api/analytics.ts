@@ -18,6 +18,7 @@ import type {
   AuditEvent,
   DashboardStats,
   MetricPoint,
+  NotificationItem,
   RetrievalPerformance,
   TimeRange,
   UsageMetrics,
@@ -153,4 +154,34 @@ export async function revokeApiKey(id: string): Promise<void> {
     return;
   }
   await request(`/api-keys/${id}`, { method: "DELETE" });
+}
+
+export async function rotateApiKey(
+  id: string,
+): Promise<{ key: ApiKey; plaintext: string }> {
+  if (USE_MOCKS) {
+    await latency(500, 900);
+    const existing = mockKeys.find((item) => item.id === id);
+    if (!existing) throw new Error("API key not found");
+    const prefix = existing.environment === "live" ? "sk_live_" : "sk_test_";
+    const plaintext = `${prefix}${Math.random().toString(36).slice(2, 18)}`;
+    const nextKey: ApiKey = {
+      ...existing,
+      id: `key_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+    };
+    const idx = mockKeys.findIndex((item) => item.id === id);
+    if (idx >= 0) mockKeys.splice(idx, 1, nextKey);
+    return { key: nextKey, plaintext };
+  }
+  return request(`/api-keys/${id}/rotate`, { method: "POST" });
+}
+
+export async function getNotifications(limit = 15): Promise<NotificationItem[]> {
+  if (USE_MOCKS) {
+    await latency(200, 400);
+    return [];
+  }
+  return request<NotificationItem[]>(`/notifications?limit=${limit}`);
 }

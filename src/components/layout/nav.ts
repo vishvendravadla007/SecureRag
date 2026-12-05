@@ -1,5 +1,6 @@
 import {
   BarChart3,
+  FileCode2,
   FolderKanban,
   FileText,
   Gauge,
@@ -44,7 +45,10 @@ export const navSections: NavSection[] = [
   },
   {
     title: "Developer",
-    items: [{ label: "API Keys", href: "/app/api-keys", icon: KeyRound }],
+    items: [
+      { label: "API Keys", href: "/app/api-keys", icon: KeyRound },
+      { label: "API Docs", href: "/app/api-docs", icon: FileCode2 },
+    ],
   },
   {
     title: "Analytics",
@@ -68,9 +72,11 @@ const breadcrumbLabels: Record<string, string> = {
   roles: "Roles & Permissions",
   "audit-logs": "Audit Logs",
   "api-keys": "API Keys",
+  "api-docs": "API Documentation",
   usage: "Usage",
   settings: "Settings",
   general: "General",
+  profile: "Profile",
   security: "Security",
   ai: "AI Configuration",
   notifications: "Notifications",

@@ -23,13 +23,19 @@ SENSITIVE_KEYS = {
     "token",
     "access_token",
     "refresh_token",
+    "reset_token",
+    "invite_token",
+    "oauth_state",
     "secret",
+    "client_secret",
     "api_key",
     "key",
     "plaintext",
     "authorization",
     "cookie",
 }
+
+_SENSITIVE_SUFFIXES = ("_token", "_secret", "_password", "_key")
 
 
 def sanitize_metadata(metadata: dict[str, Any] | None) -> dict[str, str]:
@@ -38,7 +44,8 @@ def sanitize_metadata(metadata: dict[str, Any] | None) -> dict[str, str]:
         return {}
     clean: dict[str, str] = {}
     for key, value in metadata.items():
-        if str(key).lower() in SENSITIVE_KEYS:
+        lowered = str(key).lower()
+        if lowered in SENSITIVE_KEYS or lowered.endswith(_SENSITIVE_SUFFIXES):
             continue
         clean[str(key)] = str(value)
     return clean

@@ -356,3 +356,38 @@ async def test_cross_tenant_vector_isolation(app, actor_factory):
         extra_filter={"tenant_id": tenant_b},
     )
     assert {result.document_id for result in sneaky} == {document_a}
+
+async def test_download_returns_exact_bytes_and_is_tenant_scoped(app, actor_factory):
+    content = b"Quarterly numbers: revenue up 12 percent.\n"
+    client_a, session_a = await actor_factory(
+        name="Alice", email="alice@acme.com", org="Acme Corp"
+    )
+    client_b, session_b = await actor_factory(
+        name="Bob", email="bob@globex.com", org="Globex Inc"
+    )
+    collection_a = await create_collection(client_a, session_a, name="Reports")
+    uploaded = await upload(
+        client_a,
+        session_a,
+        collection_id=collection_a["id"],
+        filename="quarterly report.txt",
+        content=content,
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document = uploaded.json()
+
+    response = await client_a.get(
+        f"/documents/{document['id']}/download", headers=auth(session_a)
+    )
+    assert response.status_code == 200
+    assert response.content == content
+    assert response.headers["content-type"].startswith("text/plain")
+    assert "attachment" in response.headers["content-disposition"]
+    assert "quarterly%20report.txt" in response.headers["content-disposition"]
+    assert response.headers["cache-control"] == "private, no-store"
+
+    foreign = await client_b.get(
+        f"/documents/{document['id']}/download", headers=auth(session_b)
+    )
+    assert foreign.status_code == 404
+    assert foreign.json()["error"]["code"] == "DOCUMENT_NOT_FOUND"

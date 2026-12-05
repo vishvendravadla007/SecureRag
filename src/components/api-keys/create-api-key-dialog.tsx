@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { copyToClipboard } from "@/lib/clipboard";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -83,7 +84,11 @@ export function CreateApiKeyDialog({ open, onOpenChange }: CreateApiKeyDialogPro
 
   const copy = async () => {
     if (!plaintext) return;
-    await navigator.clipboard.writeText(plaintext);
+    const ok = await copyToClipboard(plaintext);
+    if (!ok) {
+      toast.error("Clipboard permission denied. Please copy manually.");
+      return;
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };

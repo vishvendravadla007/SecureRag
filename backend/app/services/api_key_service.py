@@ -104,3 +104,63 @@ class ApiKeyService:
             )
             await self.db.commit()
 
+    async def rotate_key(
+        self,
+        *,
+        tenant: Tenant,
+        user: User,
+        key_id: uuid.UUID,
+        ip_address: str | None,
+        user_agent: str | None,
+    ) -> ApiKeyCreatedOut:
+        """Revoke an existing active key and mint a replacement with the same metadata."""
+        old_key = await self.repository.get(tenant.id, key_id)
+        if old_key is None or old_key.revoked_at is not None:
+            raise NotFoundError("API_KEY_NOT_FOUND")
+
+        now = datetime.now(UTC)
+        old_key.revoked_at = now
+
+        expires_at = None
+        if old_key.expires_at is not None:
+            created = (
+                old_key.created_at
+                if old_key.created_at.tzinfo
+                else old_key.created_at.replace(tzinfo=UTC)
+            )
+            exp = (
+                old_key.expires_at
+                if old_key.expires_at.tzinfo
+                else old_key.expires_at.replace(tzinfo=UTC)
+            )
+            lifetime = max(exp - created, timedelta(days=30))
+            expires_at = now + lifetime
+
+        raw_key, key_hash = generate_api_key(old_key.environment)
+        new_key = ApiKey(
+            tenant_id=tenant.id,
+            name=old_key.name,
+            key_hash=key_hash,
+            environment=old_key.environment,
+            permissions=list(old_key.permissions or []),
+            expires_at=expires_at,
+            created_by=user.id,
+        )
+        await self.repository.add(new_key)
+        await self.audit.log(
+            user=user,
+            tenant=tenant,
+            action="API_KEY_ROTATED",
+            resource_type="api_key",
+            resource_id=new_key.id,
+            resource_label=new_key.name,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata={
+                "environment": new_key.environment,
+                "previous_key_id": str(old_key.id),
+            },
+        )
+        await self.db.commit()
+        return ApiKeyCreatedOut(key=serialize_api_key(new_key), plaintext=raw_key)
+

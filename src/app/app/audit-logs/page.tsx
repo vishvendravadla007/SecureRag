@@ -28,6 +28,7 @@ import { ErrorState } from "@/components/common/error-state";
 import { AuditTable } from "@/components/security/audit-table";
 import { useAuditLogs } from "@/lib/queries";
 import { auditActions } from "@/lib/mock/audit";
+import { saveCsv } from "@/lib/download";
 import { useDebounce } from "@/hooks/use-client";
 import { formatDateTime, formatTime } from "@/lib/utils";
 import type { AuditAction, AuditEvent } from "@/lib/types";
@@ -68,16 +69,45 @@ export default function AuditLogsPage() {
     setRange("any");
   };
 
+  const exportCsv = () => {
+    if (events.length === 0) {
+      toast.info("No events match the current filters.");
+      return;
+    }
+    saveCsv(`audit-logs-${new Date().toISOString().slice(0, 10)}.csv`, [
+      [
+        "Timestamp",
+        "Action",
+        "User",
+        "Email",
+        "Resource",
+        "Resource type",
+        "IP address",
+        "Status",
+        "Metadata",
+      ],
+      ...events.map((event) => [
+        event.timestamp,
+        event.action,
+        event.user,
+        event.userEmail,
+        event.resource,
+        event.resourceType,
+        event.ipAddress,
+        event.status,
+        JSON.stringify(event.metadata),
+      ]),
+    ]);
+    toast.success(`Exported ${events.length} audit events.`);
+  };
+
   return (
     <div className="mx-auto w-full max-w-[1500px] space-y-6 p-4 sm:p-6 lg:p-8">
       <PageHeader
         title="Audit Logs"
         description="A tamper-evident record of every security-relevant action in your organization."
         actions={
-          <Button
-            variant="outline"
-            onClick={() => toast.success("Audit export queued. You'll receive an email.")}
-          >
+          <Button variant="outline" onClick={exportCsv} disabled={logs.isPending}>
             Export CSV
           </Button>
         }

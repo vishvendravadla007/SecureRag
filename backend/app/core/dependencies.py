@@ -276,7 +276,13 @@ def set_auth_cookies(
 
 def clear_auth_cookies(response, settings: Settings) -> None:
     for name in (ACCESS_COOKIE, REFRESH_COOKIE, TENANT_COOKIE):
-        response.delete_cookie(name, path="/", samesite=settings.cookie_samesite)
+        response.delete_cookie(
+            name,
+            path="/",
+            secure=settings.cookie_secure,
+            httponly=True,
+            samesite=settings.cookie_samesite,
+        )
 
 
 def client_context(request: Request) -> tuple[str | None, str | None]:

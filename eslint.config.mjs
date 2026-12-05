@@ -18,6 +18,8 @@ const eslintConfig = defineConfig([
     "build/**",
     "next-env.d.ts",
     "node_modules/**",
+    // Standalone Playwright QA harness (own package.json + toolchain):
+    "qa/**",
   ]),
 ]);
 

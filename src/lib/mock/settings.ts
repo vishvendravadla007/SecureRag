@@ -101,10 +101,13 @@ export const invoiceHistory: Invoice[] = [
 ];
 
 export const availableModels = [
+  { value: "llama-3.3-70b-versatile", label: "Llama 3.3 70B Versatile (Groq)", note: "Fast cloud inference" },
+  { value: "llama-3.1-8b-instant", label: "Llama 3.1 8B Instant (Groq)", note: "Ultra-low latency" },
   { value: "gpt-4o-mini", label: "GPT-4o mini", note: "Fast, cost-efficient" },
   { value: "gpt-4o", label: "GPT-4o", note: "Highest quality" },
   { value: "claude-3-5-sonnet", label: "Claude 3.5 Sonnet", note: "Strong reasoning" },
   { value: "llama-3.1-70b", label: "Llama 3.1 70B", note: "Self-hosted" },
+  { value: "qwen3:4b", label: "Qwen 3 4B (Local Ollama)", note: "Offline / local" },
 ];
 
 export const permissionMatrix: PermissionMatrix = {
@@ -112,8 +115,8 @@ export const permissionMatrix: PermissionMatrix = {
   upload_documents: { owner: true, admin: true, manager: true, member: true, viewer: false },
   delete_documents: { owner: true, admin: true, manager: true, member: false, viewer: false },
   manage_users: { owner: true, admin: true, manager: false, member: false, viewer: false },
-  manage_roles: { owner: true, admin: false, manager: false, member: false, viewer: false },
-  view_audit_logs: { owner: true, admin: true, manager: true, member: false, viewer: false },
+  manage_roles: { owner: true, admin: true, manager: false, member: false, viewer: false },
+  view_audit_logs: { owner: true, admin: true, manager: false, member: false, viewer: false },
   manage_api_keys: { owner: true, admin: true, manager: false, member: false, viewer: false },
   manage_ai_settings: { owner: true, admin: true, manager: false, member: false, viewer: false },
 };
@@ -130,9 +133,9 @@ export const permissionLabels: Record<keyof PermissionMatrix, string> = {
 };
 
 export const securityOverview: SecurityStatusItem[] = [
-  { label: "Tenant isolation", status: "active" as const, detail: "Per-organization index partitioning", demo: true },
-  { label: "Role-based access", status: "active" as const, detail: "5 roles configured", demo: false },
-  { label: "Audit logging", status: "active" as const, detail: "All actions retained 400 days", demo: false },
-  { label: "Encryption", status: "active" as const, detail: "TLS in transit, AES-256 at rest", demo: true },
-  { label: "API security", status: "active" as const, detail: "Scoped keys with expiry", demo: false },
+  { label: "Tenant isolation", status: "active", detail: "Every query is scoped to the authenticated organization" },
+  { label: "Role-based access", status: "active", detail: "Five roles enforced server-side" },
+  { label: "Audit logging", status: "active", detail: "Security-relevant actions are recorded" },
+  { label: "Encryption", status: "attention", detail: "TLS and at-rest encryption depend on your deployment" },
+  { label: "API keys", status: "attention", detail: "Keys are hashed and revocable; key-based authentication is not enabled yet" },
 ];

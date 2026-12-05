@@ -77,7 +77,7 @@ export default function SignupPage() {
       });
       authLogin(session.user, session.organizations);
       useUIStore.getState().setActiveOrganization(session.user.organizationId);
-      toast.success(`Workspace â€œ${values.organizationName}â€ created.`);
+      toast.success(`Workspace “${values.organizationName}” created.`);
       router.replace("/app/dashboard");
     } catch (error) {
       setServerError(error instanceof Error ? error.message : "Unable to create account.");
@@ -151,7 +151,7 @@ export default function SignupPage() {
           <PasswordInput
             id="signup-password"
             autoComplete="new-password"
-            placeholder="â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢"
+            placeholder="••••••••••••"
             {...register("password")}
           />
           <PasswordStrength password={password ?? ""} />
@@ -167,7 +167,7 @@ export default function SignupPage() {
           <PasswordInput
             id="confirm-password"
             autoComplete="new-password"
-            placeholder="â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢â€¢"
+            placeholder="••••••••••••"
             {...register("confirmPassword")}
           />
           {fieldError("confirmPassword") ? (
@@ -187,11 +187,11 @@ export default function SignupPage() {
             />
             <Label htmlFor="terms" className="text-sm font-normal leading-snug text-muted-foreground">
               I agree to the{" "}
-              <Link href="/login" className="font-medium text-primary hover:underline">
+              <Link href="/terms" className="font-medium text-primary hover:underline">
                 Terms of Service
               </Link>{" "}
               and{" "}
-              <Link href="/login" className="font-medium text-primary hover:underline">
+              <Link href="/privacy" className="font-medium text-primary hover:underline">
                 Privacy Policy
               </Link>
               .
@@ -208,7 +208,7 @@ export default function SignupPage() {
           {submitting ? (
             <>
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              Creating workspaceâ€¦
+              Creating workspace…
             </>
           ) : (
             <>

@@ -7,26 +7,35 @@ import {
   getActivitySeries,
   getApiKeys,
   getDashboardStats,
+  getNotifications,
   getUsage,
   createApiKey,
   revokeApiKey,
+  rotateApiKey,
   type AuditFilters,
   type UsageWindow,
 } from "@/lib/api/analytics";
 import {
+  assignCollectionDocuments,
   createCollection,
+  deleteCollection,
   getCollections,
   getUsers,
   inviteUser,
   removeUser,
+  updateCollection,
   updateUserRole,
   updateUserStatus,
 } from "@/lib/api/directory";
 import {
   deleteDocument,
+  downloadDocument,
   getDocument,
+  getDocumentActivity,
   getDocumentPages,
+  getDocumentPermissions,
   getDocuments,
+  reingestDocumentFile,
   updateDocument,
   updateDocumentPermissions,
   uploadDocument,
@@ -57,11 +66,14 @@ export const queryKeys = {
   documents: (filters: DocumentFilters) => ["documents", filters] as const,
   document: (id: string) => ["document", id] as const,
   documentPages: (id: string) => ["document-pages", id] as const,
+  documentPermissions: (id: string) => ["document-permissions", id] as const,
+  documentActivity: (id: string) => ["document-activity", id] as const,
   collections: ["collections"] as const,
   users: ["users"] as const,
   conversations: ["conversations"] as const,
   conversation: (id: string) => ["conversation", id] as const,
   dashboard: ["dashboard"] as const,
+  notifications: ["notifications"] as const,
   usage: (range: TimeRange, custom?: UsageWindow) =>
     ["usage", range, custom?.from ?? null, custom?.to ?? null] as const,
   activity: (range: TimeRange) => ["activity", range] as const,
@@ -99,6 +111,30 @@ export function useDocumentPages(id: string, enabled = true) {
     queryKey: queryKeys.documentPages(id),
     queryFn: () => getDocumentPages(id),
     enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useDocumentPermissions(id: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.documentPermissions(id),
+    queryFn: () => getDocumentPermissions(id),
+    enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useDocumentActivity(id: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.documentActivity(id),
+    queryFn: () => getDocumentActivity(id),
+    enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useNotifications() {
+  return useQuery({
+    queryKey: queryKeys.notifications,
+    queryFn: () => getNotifications(15),
+    refetchInterval: 60_000,
   });
 }
 
@@ -140,10 +176,14 @@ export function useActivitySeries(range: TimeRange) {
   });
 }
 
-export function useAuditLogs(filters: AuditFilters) {
+export function useAuditLogs(
+  filters: AuditFilters,
+  options: { enabled?: boolean } = {},
+) {
   return useQuery({
     queryKey: queryKeys.audit(filters),
     queryFn: () => getAuditLogs(filters),
+    enabled: options.enabled ?? true,
   });
 }
 
@@ -192,6 +232,8 @@ export function useUploadDocument(options?: MutationOptions<Awaited<ReturnType<t
     ...options,
     onSuccess: (data, vars) => {
       void queryClient.invalidateQueries({ queryKey: ["documents"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.collections });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.dashboard });
       options?.onSuccess?.(data, vars);
     },
   });
@@ -204,6 +246,8 @@ export function useDeleteDocument(options?: MutationOptions<void, string>) {
     ...options,
     onSuccess: (data, vars) => {
       void queryClient.invalidateQueries({ queryKey: ["documents"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.collections });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.dashboard });
       options?.onSuccess?.(data, vars);
     },
   });
@@ -223,12 +267,41 @@ export function useUpdateDocument(
     onSuccess: (data, vars) => {
       void queryClient.invalidateQueries({ queryKey: ["documents"] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.document(vars[0]) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.documentActivity(vars[0]) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.collections });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.dashboard });
       options?.onSuccess?.(data, vars);
     },
   });
 }
 
+export function useReingestDocument() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      file,
+      onProgress,
+    }: {
+      id: string;
+      file: File;
+      onProgress?: (fraction: number) => void;
+    }) => reingestDocumentFile(id, file, onProgress),
+    onSuccess: (_data, vars) => {
+      void queryClient.invalidateQueries({ queryKey: ["documents"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.document(vars.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.documentPages(vars.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.documentActivity(vars.id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.collections });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.dashboard });
+      toast.success("Document re-indexed.");
+    },
+    onError: (error) => toast.error(error.message || "Re-indexing failed."),
+  });
+}
+
 export function useUpdateDocumentPermissions() {
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({
       id,
@@ -239,8 +312,20 @@ export function useUpdateDocumentPermissions() {
       scope: "everyone" | "members" | "roles" | "users";
       targets: string[];
     }) => updateDocumentPermissions(id, scope, targets),
-    onSuccess: () => toast.success("Document permissions updated."),
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.documentPermissions(variables.id),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.document(variables.id) });
+      toast.success("Document permissions updated.");
+    },
     onError: (error) => toast.error(error.message || "Permission update failed."),
+  });
+}
+
+export function useDownloadDocument() {
+  return useMutation({
+    mutationFn: ({ id }: { id: string; name: string }) => downloadDocument(id),
   });
 }
 
@@ -250,9 +335,62 @@ export function useCreateCollection() {
     mutationFn: createCollection,
     onSuccess: (data) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.collections });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.dashboard });
       toast.success(`Collection “${data.name}” created.`);
     },
     onError: (error) => toast.error(error.message || "Failed to create collection."),
+  });
+}
+
+export function useUpdateCollection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      patch,
+    }: {
+      id: string;
+      patch: Parameters<typeof updateCollection>[1];
+    }) => updateCollection(id, patch),
+    onSuccess: (data) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.collections });
+      void queryClient.invalidateQueries({ queryKey: ["documents"] });
+      toast.success(`Collection “${data.name}” updated.`);
+    },
+    onError: (error) => toast.error(error.message || "Failed to update collection."),
+  });
+}
+
+export function useDeleteCollection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: deleteCollection,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.collections });
+      void queryClient.invalidateQueries({ queryKey: ["documents"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.dashboard });
+      toast.success("Collection deleted. Its documents were kept as unfiled.");
+    },
+    onError: (error) => toast.error(error.message || "Failed to delete collection."),
+  });
+}
+
+export function useAssignCollectionDocuments() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      collectionId,
+      documentIds,
+    }: {
+      collectionId: string;
+      documentIds: string[];
+    }) => assignCollectionDocuments(collectionId, documentIds),
+    onSuccess: (data) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.collections });
+      void queryClient.invalidateQueries({ queryKey: ["documents"] });
+      toast.success(`Assigned documents to “${data.name}”.`);
+    },
+    onError: (error) => toast.error(error.message || "Failed to assign documents."),
   });
 }
 
@@ -325,6 +463,18 @@ export function useRevokeApiKey() {
       toast.success("API key revoked.");
     },
     onError: (error) => toast.error(error.message || "Failed to revoke key."),
+  });
+}
+
+export function useRotateApiKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: rotateApiKey,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys });
+      toast.success("API key rotated. Copy the new key now.");
+    },
+    onError: (error) => toast.error(error.message || "Failed to rotate key."),
   });
 }
 

@@ -2,8 +2,20 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { Clock, Copy, KeyRound, MoreHorizontal, Plus, ShieldCheck, Trash2 } from "lucide-react";
+import {
+  Check,
+  Clock,
+  Copy,
+  KeyRound,
+  MoreHorizontal,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Trash2,
+  TriangleAlert,
+} from "lucide-react";
 import { PageHeader } from "@/components/common/page-header";
+import { copyToClipboard } from "@/lib/clipboard";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -24,18 +36,46 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { EmptyState } from "@/components/common/empty-state";
 import { ErrorState } from "@/components/common/error-state";
 import { CreateApiKeyDialog } from "@/components/api-keys/create-api-key-dialog";
-import { useApiKeys, useRevokeApiKey } from "@/lib/queries";
+import { useApiKeys, useRevokeApiKey, useRotateApiKey } from "@/lib/queries";
 import { formatDate, timeAgo } from "@/lib/utils";
 import type { ApiKey } from "@/lib/types";
 
 export default function ApiKeysPage() {
   const [open, setOpen] = React.useState(false);
   const [pendingRevoke, setPendingRevoke] = React.useState<ApiKey | null>(null);
+  const [pendingRotate, setPendingRotate] = React.useState<ApiKey | null>(null);
+  const [rotatedPlaintext, setRotatedPlaintext] = React.useState<{
+    name: string;
+    plaintext: string;
+  } | null>(null);
+  const [copiedRotated, setCopiedRotated] = React.useState(false);
+
   const keys = useApiKeys();
   const revoke = useRevokeApiKey();
+  const rotate = useRotateApiKey();
+
+  const copyRotated = async () => {
+    if (!rotatedPlaintext) return;
+    const ok = await copyToClipboard(rotatedPlaintext.plaintext);
+    if (!ok) {
+      toast.error("Clipboard permission denied. Please copy manually.");
+      return;
+    }
+    setCopiedRotated(true);
+    setTimeout(() => setCopiedRotated(false), 1800);
+  };
 
   return (
     <div className="mx-auto w-full max-w-[1500px] space-y-6 p-4 sm:p-6 lg:p-8">
@@ -53,7 +93,7 @@ export default function ApiKeysPage() {
       <div className="flex flex-wrap items-center gap-2">
         <Badge variant="secondary" className="gap-1.5">
           <ShieldCheck className="h-3.5 w-3.5 text-success" />
-          Keys are shown once at creation
+          Keys are shown once at creation or rotation
         </Badge>
         <Badge variant="outline" className="text-muted-foreground">
           {(keys.data ?? []).length} active keys
@@ -63,7 +103,7 @@ export default function ApiKeysPage() {
       {keys.isError ? (
         <ErrorState
           title="We couldn't load your API keys"
-          description="The credentials service didn't respond."
+          description="Only organization owners and admins can manage API keys."
           onRetry={() => void keys.refetch()}
         />
       ) : keys.isPending ? (
@@ -126,17 +166,22 @@ export default function ApiKeysPage() {
                         <MoreHorizontal className="h-4 w-4" />
                       </Button>
                     </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end" className="w-44">
+                    <DropdownMenuContent align="end" className="w-48">
                       <DropdownMenuItem
-                        onClick={() => {
-                          void navigator.clipboard.writeText(key.maskedKey);
-                          toast.info("Masked value copied. The full key is not recoverable.");
+                        onClick={async () => {
+                          const ok = await copyToClipboard(key.maskedKey);
+                          if (ok) {
+                            toast.info("Masked value copied. The full key is not recoverable.");
+                          } else {
+                            toast.error("Clipboard permission denied.");
+                          }
                         }}
                       >
                         <Copy className="mr-2 h-4 w-4" />
                         Copy masked value
                       </DropdownMenuItem>
-                      <DropdownMenuItem onClick={() => toast.success("Rotation scheduled.")}>
+                      <DropdownMenuItem onClick={() => setPendingRotate(key)}>
+                        <RefreshCw className="mr-2 h-4 w-4" />
                         Rotate key
                       </DropdownMenuItem>
                       <DropdownMenuSeparator />
@@ -188,6 +233,94 @@ export default function ApiKeysPage() {
       )}
 
       <CreateApiKeyDialog open={open} onOpenChange={setOpen} />
+
+      <AlertDialog
+        open={Boolean(pendingRotate)}
+        onOpenChange={(openState) => {
+          if (!openState) setPendingRotate(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Rotate “{pendingRotate?.name}”?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This immediately revokes the existing key and issues a new secret with the same
+              permissions and environment. Integrations using the old key will stop working.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={rotate.isPending}
+              onClick={(event) => {
+                event.preventDefault();
+                if (!pendingRotate) return;
+                const keyName = pendingRotate.name;
+                rotate.mutate(pendingRotate.id, {
+                  onSuccess: (result) => {
+                    setPendingRotate(null);
+                    setCopiedRotated(false);
+                    setRotatedPlaintext({ name: keyName, plaintext: result.plaintext });
+                  },
+                });
+              }}
+            >
+              {rotate.isPending ? "Rotating…" : "Rotate key"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <Dialog
+        open={Boolean(rotatedPlaintext)}
+        onOpenChange={(next) => {
+          if (!next) {
+            setRotatedPlaintext(null);
+            setCopiedRotated(false);
+          }
+        }}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <KeyRound className="h-4.5 w-4.5 text-primary" />
+              Rotated API key — {rotatedPlaintext?.name}
+            </DialogTitle>
+            <DialogDescription>
+              The previous key has been revoked. Copy this replacement key now.
+            </DialogDescription>
+          </DialogHeader>
+
+          <Alert
+            variant="destructive"
+            className="border-warning/40 bg-warning/10 text-warning [&>svg]:text-warning"
+          >
+            <TriangleAlert className="h-4 w-4" />
+            <AlertTitle>Copy this key now. You won&apos;t be able to see it again.</AlertTitle>
+            <AlertDescription className="text-warning/90">
+              Update your integrations and secret manager immediately.
+            </AlertDescription>
+          </Alert>
+
+          <div className="flex items-center gap-2 rounded-lg border bg-muted/50 p-2.5">
+            <code className="scrollbar-thin min-w-0 flex-1 overflow-x-auto whitespace-pre font-mono text-xs">
+              {rotatedPlaintext?.plaintext}
+            </code>
+            <Button size="sm" onClick={() => void copyRotated()} className="shrink-0">
+              {copiedRotated ? (
+                <Check className="mr-1.5 h-4 w-4" />
+              ) : (
+                <Copy className="mr-1.5 h-4 w-4" />
+              )}
+              {copiedRotated ? "Copied" : "Copy"}
+            </Button>
+          </div>
+
+          <DialogFooter>
+            <Button onClick={() => setRotatedPlaintext(null)}>Done</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog
         open={Boolean(pendingRevoke)}

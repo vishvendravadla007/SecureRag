@@ -63,6 +63,7 @@ def get_vector_store(settings: Settings) -> VectorStore:
         url=settings.qdrant_url,
         api_key=settings.qdrant_api_key,
         collection=settings.qdrant_collection,
+        timeout=settings.qdrant_timeout_seconds,
     )
 
 

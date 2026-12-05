@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from tests.conftest import auth, create_collection, create_document
@@ -70,6 +72,17 @@ async def test_member_cannot_change_settings(owner, member):
     assert response.status_code == 403
 
 
+async def test_general_settings_reject_malformed_default_collection(owner):
+    client, session = owner
+    response = await client.put(
+        "/settings/general",
+        json={"defaultCollectionId": "not-a-uuid"},
+        headers=auth(session),
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
 async def test_viewer_cannot_create_collections(viewer):
     client, session = viewer
     response = await client.post(
@@ -129,6 +142,19 @@ async def test_member_cannot_promote_themselves(member):
         headers=auth(session),
     )
     assert response.status_code == 403
+
+
+async def test_update_user_with_empty_payload_returns_422_not_500(owner):
+    """Regression: empty update payloads must surface pydantic validation errors
+    (422 VALIDATION_ERROR) — not crash into a 500 when error details carry a raw
+    exception object from the custom model validator."""
+    client, session = owner
+    response = await client.patch(f"/users/{session['user']['id']}", json={}, headers=auth(session))
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    # the error envelope must itself be JSON serializable
+    assert isinstance(json.dumps(body), str)
 
 
 async def test_owner_can_promote_member(owner, member):

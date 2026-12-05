@@ -1,8 +1,6 @@
 "use client";
 
-import * as React from "react";
-import { toast } from "sonner";
-import { Check, Lock, Minus } from "lucide-react";
+import { Check, Minus } from "lucide-react";
 import {
   Table,
   TableBody,
@@ -11,38 +9,20 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Button } from "@/components/ui/button";
-import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { permissionLabels, permissionMatrix as seed } from "@/lib/mock/settings";
+import { permissionLabels, permissionMatrix as matrix } from "@/lib/mock/settings";
 import { roleLabels } from "@/lib/mock/users";
-import { cn } from "@/lib/utils";
-import type { PermissionKey, PermissionMatrix, Role } from "@/lib/types";
+import type { PermissionKey, Role } from "@/lib/types";
 
 const roles: Role[] = ["owner", "admin", "manager", "member", "viewer"];
 
+/**
+ * Read-only reference. The backend owns authorization; this matrix mirrors the
+ * server's role hierarchy so users can see what each role can do. Editing role
+ * capabilities is not exposed by the API, so the UI must not pretend to save.
+ */
 export function PermissionMatrix() {
-  const [matrix, setMatrix] = React.useState<PermissionMatrix>(seed);
-  const [dirty, setDirty] = React.useState(false);
-
-  const toggle = (permission: PermissionKey, role: Role) => {
-    if (role === "owner") return;
-    setMatrix((current) => ({
-      ...current,
-      [permission]: {
-        ...current[permission],
-        [role]: !current[permission][role],
-      },
-    }));
-    setDirty(true);
-  };
-
-  const save = () => {
-    setDirty(false);
-    toast.success("Role permissions updated.");
-  };
-
   const enabledCount = (role: Role) =>
     (Object.keys(matrix) as PermissionKey[]).filter((key) => matrix[key][role]).length;
 
@@ -52,19 +32,12 @@ export function PermissionMatrix() {
         <div className="space-y-1.5">
           <CardTitle className="text-base font-semibold">Permission matrix</CardTitle>
           <CardDescription>
-            Changes apply to every member holding that role across the organization.
+            Read-only reference of the capabilities enforced by the backend for each role.
           </CardDescription>
         </div>
-        <div className="flex items-center gap-2">
-          {dirty ? (
-            <Badge variant="outline" className="border-warning/40 text-warning">
-              Unsaved changes
-            </Badge>
-          ) : null}
-          <Button onClick={save} disabled={!dirty}>
-            Save changes
-          </Button>
-        </div>
+        <Badge variant="outline" className="text-muted-foreground">
+          Read-only
+        </Badge>
       </CardHeader>
 
       <CardContent className="space-y-5">
@@ -101,22 +74,20 @@ export function PermissionMatrix() {
                     {permissionLabels[permission]}
                   </TableCell>
                   {roles.map((role) => {
-                    const checked = matrix[permission][role];
-                    const locked = role === "owner";
+                    const granted = matrix[permission][role];
                     return (
                       <TableCell key={role} className="text-center">
-                        <span className="inline-flex items-center justify-center gap-1.5">
-                          <Switch
-                            checked={checked}
-                            disabled={locked}
-                            onCheckedChange={() => toggle(permission, role)}
-                            aria-label={`${permissionLabels[permission]} for ${roleLabels[role]}`}
-                            className={cn(locked && "opacity-70")}
+                        {granted ? (
+                          <Check
+                            className="mx-auto h-4 w-4 text-success"
+                            aria-label={`${permissionLabels[permission]} granted to ${roleLabels[role]}`}
                           />
-                          {locked ? (
-                            <Lock className="h-3 w-3 text-muted-foreground" aria-hidden="true" />
-                          ) : null}
-                        </span>
+                        ) : (
+                          <Minus
+                            className="mx-auto h-4 w-4 text-muted-foreground"
+                            aria-label={`${permissionLabels[permission]} not granted to ${roleLabels[role]}`}
+                          />
+                        )}
                       </TableCell>
                     );
                   })}
@@ -132,9 +103,6 @@ export function PermissionMatrix() {
           </span>
           <span className="inline-flex items-center gap-1.5">
             <Minus className="h-3.5 w-3.5" /> Not granted
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <Lock className="h-3.5 w-3.5" /> Owner permissions are immutable
           </span>
         </div>
       </CardContent>

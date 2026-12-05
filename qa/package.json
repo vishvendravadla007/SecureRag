@@ -1,0 +1,15 @@
+{
+  "name": "securerag-qa",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Isolated Playwright QA harness for SecureRAG (does not modify root package.json)",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.0"
+  },
+  "dependencies": {
+    "package.json": "^2.0.1"
+  }
+}

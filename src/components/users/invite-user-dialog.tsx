@@ -26,6 +26,7 @@ import {
 } from "@/components/ui/select";
 import { useInviteUser } from "@/lib/queries";
 import { departments, roleDescriptions, roleLabels } from "@/lib/mock/users";
+import { useAuthStore, useUIStore } from "@/stores/ui";
 import type { Role } from "@/lib/types";
 
 const schema = z.object({
@@ -44,6 +45,11 @@ interface InviteUserDialogProps {
 
 export function InviteUserDialog({ open, onOpenChange }: InviteUserDialogProps) {
   const invite = useInviteUser();
+  // Show the real active organization instead of a hardcoded name.
+  const organizations = useAuthStore((state) => state.organizations);
+  const activeOrgId = useUIStore((state) => state.activeOrganizationId);
+  const activeOrg = organizations.find((org) => org.id === activeOrgId) ?? organizations[0];
+  const orgName = activeOrg?.name ?? "your organization";
 
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
@@ -74,7 +80,7 @@ export function InviteUserDialog({ open, onOpenChange }: InviteUserDialogProps) 
         <DialogHeader>
           <DialogTitle>Invite team member</DialogTitle>
           <DialogDescription>
-            They&apos;ll receive an email with a secure link to join Acme Technologies.
+            They&apos;ll receive an email with a secure link to join {orgName}.
           </DialogDescription>
         </DialogHeader>
 

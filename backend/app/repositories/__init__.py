@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.identifiers import parse_uuid
 from app.models import (
     AuditLog,
     Collection,
@@ -151,6 +152,12 @@ class CollectionRepository:
         )
         return int(result.scalar_one())
 
+    async def count(self, tenant_id: uuid.UUID) -> int:
+        result = await self.db.execute(
+            select(func.count(Collection.id)).where(Collection.tenant_id == tenant_id)
+        )
+        return int(result.scalar_one())
+
     async def add(self, collection: Collection) -> Collection:
         self.db.add(collection)
         await self.db.flush()
@@ -230,7 +237,9 @@ class DocumentRepository:
                 or_(ilike(Document.name, search), ilike(User.name, search))
             )
         if collection_id and collection_id != "all":
-            query = query.where(Document.collection_id == uuid.UUID(collection_id))
+            query = query.where(
+                Document.collection_id == parse_uuid(collection_id, field="collectionId")
+            )
         if department and department != "all":
             query = query.where(User.department == department)
         if classification and classification != "all":
@@ -282,6 +291,15 @@ class DocumentRepository:
         if since is not None:
             query = query.where(Document.created_at >= since)
         return int((await self.db.execute(query)).scalar_one())
+
+    async def count_by_status(self, tenant_id: uuid.UUID, status: str) -> int:
+        result = await self.db.execute(
+            select(func.count(Document.id)).where(
+                Document.tenant_id == tenant_id,
+                Document.status == status,
+            )
+        )
+        return int(result.scalar_one())
 
     async def count_in_collection(self, collection_id: uuid.UUID) -> int:
         result = await self.db.execute(

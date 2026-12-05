@@ -178,6 +178,27 @@ def _validation_summary(exc: RequestValidationError) -> str:
     return "Validation failed — " + "; ".join(parts)
 
 
+def _json_safe_error_details(exc: RequestValidationError) -> list[dict]:
+    """Deep-copy pydantic error dicts into JSON-serializable primitives.
+
+    Custom validators that raise plain exceptions embed the raw exception in
+    ``ctx`` (e.g. ``{"error": ValueError(...)}``). ``json.dumps`` cannot
+    serialize exception objects, which previously crashed the validation error
+    response and surfaced as a 500 instead of the intended 422.
+    """
+    safe_errors: list[dict] = []
+    for err in exc.errors():
+        safe_err = dict(err)
+        ctx = safe_err.get("ctx")
+        if isinstance(ctx, dict):
+            safe_err["ctx"] = {
+                key: str(value) if isinstance(value, BaseException) else value
+                for key, value in ctx.items()
+            }
+        safe_errors.append(safe_err)
+    return safe_errors
+
+
 def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def _app_error_handler(_: Request, exc: AppError) -> JSONResponse:
@@ -193,7 +214,7 @@ def install_exception_handlers(app: FastAPI) -> None:
             content=error_payload(
                 "VALIDATION_ERROR",
                 _validation_summary(exc),
-                details=exc.errors(),
+                details=_json_safe_error_details(exc),
             ),
         )
 

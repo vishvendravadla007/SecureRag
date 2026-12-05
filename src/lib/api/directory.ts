@@ -49,6 +49,32 @@ export async function updateCollection(
   return request<Collection>(`/collections/${id}`, { method: "PATCH", body: patch });
 }
 
+export async function deleteCollection(id: string): Promise<void> {
+  if (USE_MOCKS) {
+    await latency(250, 500);
+    const index = mockCollections.findIndex((item) => item.id === id);
+    if (index >= 0) mockCollections.splice(index, 1);
+    return;
+  }
+  await request(`/collections/${id}`, { method: "DELETE" });
+}
+
+export async function assignCollectionDocuments(
+  collectionId: string,
+  documentIds: string[],
+): Promise<Collection> {
+  if (USE_MOCKS) {
+    await latency(300, 600);
+    const found = mockCollections.find((item) => item.id === collectionId);
+    if (!found) throw new Error("Collection not found");
+    return { ...found, documentCount: found.documentCount + documentIds.length };
+  }
+  return request<Collection>(`/collections/${collectionId}/documents`, {
+    method: "POST",
+    body: { documentIds },
+  });
+}
+
 export async function getUsers(): Promise<User[]> {
   if (USE_MOCKS) {
     await latency();

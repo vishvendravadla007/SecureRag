@@ -2,23 +2,45 @@
 
 import * as React from "react";
 import { useParams } from "next/navigation";
-import { History, Lock, ShieldCheck } from "lucide-react";
+import { AlertTriangle, Check, History, Lock, RefreshCw, ShieldCheck } from "lucide-react";
+import { toast } from "sonner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/common/skeletons";
 import { ErrorState } from "@/components/common/error-state";
 import { DocumentDetailHeader } from "@/components/documents/document-detail-header";
 import { DocumentPermissions } from "@/components/documents/document-permissions";
-import { useDocument, useDocumentPages } from "@/lib/queries";
-import { formatDate, timeAgo } from "@/lib/utils";
+import {
+  useCollections,
+  useDocument,
+  useDocumentActivity,
+  useDocumentPages,
+  useReingestDocument,
+  useUpdateDocument,
+} from "@/lib/queries";
+import { useAuthStore, useUIStore } from "@/stores/ui";
+import { formatDate, formatDateTime, timeAgo } from "@/lib/utils";
+import type { Classification } from "@/lib/types";
 
-const activityFeed = [
-  { id: "a1", label: "Indexed into vector store", timestamp: "2 hours ago", tone: "text-success" },
-  { id: "a2", label: "Access policy updated by Sarah Johnson", timestamp: "5 hours ago", tone: "text-primary" },
-  { id: "a3", label: "Cited in 14 AI answers", timestamp: "yesterday", tone: "text-muted-foreground" },
-  { id: "a4", label: "Uploaded by Vishvendra Vadla", timestamp: "120 days ago", tone: "text-muted-foreground" },
-];
+const activityLabels: Record<string, string> = {
+  DOCUMENT_UPLOAD: "Uploaded and queued for indexing",
+  DOCUMENT_INDEXED: "Indexed into the vector store",
+  DOCUMENT_DOWNLOAD: "Downloaded",
+  DOCUMENT_UPDATE: "Details updated",
+  DOCUMENT_DELETE: "Deleted",
+  PERMISSION_CHANGED: "Access policy updated",
+  INGESTION_FAILED: "Indexing failed",
+};
 
 export default function DocumentDetailPage() {
   const params = useParams<{ id: string }>();
@@ -26,6 +48,23 @@ export default function DocumentDetailPage() {
   const [tab, setTab] = React.useState("overview");
   const { data, isPending, isError, refetch } = useDocument(id);
   const pages = useDocumentPages(id, tab === "content");
+  const activity = useDocumentActivity(id, tab === "activity");
+  const collections = useCollections();
+  const updateDocument = useUpdateDocument();
+  const reingest = useReingestDocument();
+  const reingestInputRef = React.useRef<HTMLInputElement>(null);
+  const currentUser = useAuthStore((state) => state.user);
+  const currentRole = currentUser?.role;
+  const canEdit =
+    currentRole === "owner" ||
+    currentRole === "admin" ||
+    currentRole === "manager" ||
+    (currentRole === "member" && data?.owner === currentUser?.name);
+  // The permissions copy references the active organization, not a hardcoded tenant.
+  const organizations = useAuthStore((state) => state.organizations);
+  const activeOrgId = useUIStore((state) => state.activeOrganizationId);
+  const activeOrg = organizations.find((org) => org.id === activeOrgId) ?? organizations[0];
+  const orgName = activeOrg?.name ?? "your organization";
 
   if (isPending) {
     return (
@@ -92,6 +131,99 @@ export default function DocumentDetailPage() {
                   <InfoRow label="Pages detected" value={String(data.pageCount)} />
                   <InfoRow label="Chunks indexed" value={String(data.chunkCount)} />
                 </div>
+
+                {canEdit ? (
+                  <div className="grid gap-3 border-t pt-4 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="doc-detail-collection" className="text-xs text-muted-foreground">
+                        Assigned collection
+                      </Label>
+                      <Select
+                        value={data.collectionId ?? ""}
+                        onValueChange={(value) =>
+                          updateDocument.mutate(
+                            [data.id, { collectionId: value }],
+                            {
+                              onSuccess: () => toast.success("Collection updated."),
+                              onError: (err) => toast.error(err.message || "Update failed."),
+                            },
+                          )
+                        }
+                        disabled={updateDocument.isPending}
+                      >
+                        <SelectTrigger id="doc-detail-collection" aria-label="Assigned collection">
+                          <SelectValue placeholder="Select a collection" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {(collections.data ?? []).map((collection) => (
+                            <SelectItem key={collection.id} value={collection.id}>
+                              {collection.name}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label htmlFor="doc-detail-class" className="text-xs text-muted-foreground">
+                        Classification
+                      </Label>
+                      <Select
+                        value={data.classification}
+                        onValueChange={(value) =>
+                          updateDocument.mutate(
+                            [data.id, { classification: value as Classification }],
+                            {
+                              onSuccess: () => toast.success("Classification updated."),
+                              onError: (err) => toast.error(err.message || "Update failed."),
+                            },
+                          )
+                        }
+                        disabled={updateDocument.isPending}
+                      >
+                        <SelectTrigger id="doc-detail-class" aria-label="Classification">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="public">Public</SelectItem>
+                          <SelectItem value="internal">Internal</SelectItem>
+                          <SelectItem value="confidential">Confidential</SelectItem>
+                          <SelectItem value="restricted">Restricted</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                ) : null}
+
+                {canEdit && (data.status === "failed" || data.status === "processing") ? (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-muted/30 p-3">
+                    <p className="text-xs text-muted-foreground">
+                      Need to replace or re-index the file content? Upload a new version below.
+                    </p>
+                    <input
+                      ref={reingestInputRef}
+                      type="file"
+                      accept=".pdf,.docx,.txt,.md,.csv,.json"
+                      className="hidden"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) {
+                          reingest.mutate({ id: data.id, file });
+                        }
+                        event.target.value = "";
+                      }}
+                    />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={reingest.isPending}
+                      onClick={() => reingestInputRef.current?.click()}
+                    >
+                      <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                      {reingest.isPending ? "Re-indexing…" : "Re-upload & index"}
+                    </Button>
+                  </div>
+                ) : null}
               </CardContent>
             </Card>
 
@@ -104,10 +236,14 @@ export default function DocumentDetailPage() {
                 <CardDescription>Applies to this document</CardDescription>
               </CardHeader>
               <CardContent className="space-y-3 text-sm">
-                <SecurityRow label="Organization isolated" value="Active" demo />
-                <SecurityRow label="Access controlled" value="Active" />
-                <SecurityRow label="Citation tracking" value="Enabled" />
-                <SecurityRow label="Encryption at rest" value="Active" demo />
+                <SecurityRow label="Organization isolated" value="Enforced by API" status="active" />
+                <SecurityRow label="Access controlled" value="Backend policy" status="active" />
+                <SecurityRow label="Citation tracking" value="Enabled" status="active" />
+                <SecurityRow
+                  label="Encryption at rest"
+                  value="Not verified"
+                  status="attention"
+                />
               </CardContent>
             </Card>
           </div>
@@ -171,7 +307,7 @@ export default function DocumentDetailPage() {
                 Document permissions
               </CardTitle>
               <CardDescription>
-                Decide who inside Acme Technologies can retrieve this document.
+                Decide who inside {orgName} can retrieve this document.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -192,15 +328,40 @@ export default function DocumentDetailPage() {
               </CardDescription>
             </CardHeader>
             <CardContent>
-              <ol className="space-y-4 border-l pl-5">
-                {activityFeed.map((item) => (
-                  <li key={item.id} className="relative">
-                    <span className="absolute -left-[26px] top-1.5 h-2.5 w-2.5 rounded-full border bg-background" />
-                    <p className={`text-sm ${item.tone}`}>{item.label}</p>
-                    <p className="text-xs text-muted-foreground">{item.timestamp}</p>
-                  </li>
-                ))}
-              </ol>
+              {activity.isPending ? (
+                <div className="space-y-3">
+                  {Array.from({ length: 3 }).map((_, index) => (
+                    <div key={index} className="h-10 animate-pulse rounded-md bg-muted/60" />
+                  ))}
+                </div>
+              ) : activity.isError ? (
+                <p className="text-sm text-destructive" role="alert">
+                  We couldn&apos;t load the activity history. Check your access and try again.
+                </p>
+              ) : (activity.data ?? []).length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  No recorded activity for this document yet.
+                </p>
+              ) : (
+                <ol className="space-y-4 border-l pl-5">
+                  {(activity.data ?? []).map((event) => (
+                    <li key={event.id} className="relative">
+                      <span className="absolute -left-[26px] top-1.5 h-2.5 w-2.5 rounded-full border bg-background" />
+                      <p className="text-sm">
+                        {activityLabels[event.action] ?? event.action} by {event.user}
+                        {event.status === "failure" ? (
+                          <span className="ml-2 text-xs font-medium text-destructive">
+                            failed
+                          </span>
+                        ) : null}
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        {formatDateTime(event.timestamp)}
+                      </p>
+                    </li>
+                  ))}
+                </ol>
+              )}
             </CardContent>
           </Card>
         </TabsContent>
@@ -218,18 +379,25 @@ function InfoRow({ label, value, capitalize }: { label: string; value: string; c
   );
 }
 
-function SecurityRow({ label, value, demo }: { label: string; value: string; demo?: boolean }) {
+function SecurityRow({
+  label,
+  value,
+  status,
+}: {
+  label: string;
+  value: string;
+  status: "active" | "attention";
+}) {
   return (
     <div className="flex items-center justify-between gap-3">
       <span className="text-muted-foreground">{label}</span>
       <span className="flex items-center gap-1.5 font-medium">
         {value}
-        <span className="text-success">✓</span>
-        {demo ? (
-          <Badge variant="outline" className="text-[10px] text-muted-foreground">
-            demo
-          </Badge>
-        ) : null}
+        {status === "active" ? (
+          <Check className="h-3.5 w-3.5 text-success" aria-hidden="true" />
+        ) : (
+          <AlertTriangle className="h-3.5 w-3.5 text-warning" aria-hidden="true" />
+        )}
       </span>
     </div>
   );

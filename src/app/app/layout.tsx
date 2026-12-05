@@ -11,13 +11,19 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const user = useAuthStore((state) => state.user);
   const authLogin = useAuthStore((state) => state.login);
-  const [hydrating, setHydrating] = React.useState(!user);
+  const [hydrating, setHydrating] = React.useState(true);
+  const [slowLoad, setSlowLoad] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!hydrating) return;
+    const timer = window.setTimeout(() => setSlowLoad(true), 5000);
+    return () => window.clearTimeout(timer);
+  }, [hydrating]);
 
   useEffect(() => {
-    if (user) {
-      setHydrating(false);
-      return;
-    }
+    // Always revalidate against the server, even when a user is persisted:
+    // localStorage is only a cache, and this also refreshes the in-memory
+    // access token used for the Bearer fallback.
     let cancelled = false;
     (async () => {
       try {
@@ -27,6 +33,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
         useUIStore.getState().setActiveOrganization(session.user.organizationId);
       } catch {
         if (cancelled) return;
+        useAuthStore.getState().logout();
         router.replace("/login");
       } finally {
         if (!cancelled) setHydrating(false);
@@ -35,7 +42,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [user, router, authLogin]);
+  }, [router, authLogin]);
 
   if (hydrating || !user) {
     return (
@@ -46,6 +53,11 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
             aria-hidden="true"
           />
           <p className="text-sm text-muted-foreground">Loading your workspace…</p>
+          {slowLoad ? (
+            <p className="text-xs text-muted-foreground">
+              Connecting to the workspace server… this may take a few seconds if waking up.
+            </p>
+          ) : null}
         </div>
       </div>
     );

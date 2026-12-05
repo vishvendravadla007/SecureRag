@@ -121,7 +121,7 @@ def decode_token(token: str, settings: Settings, expected_type: str) -> uuid.UUI
         raise AppError("AUTH_TOKEN_INVALID", "Token has the wrong purpose.")
     try:
         return uuid.UUID(payload["sub"])
-    except (KeyError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         raise AppError("AUTH_TOKEN_INVALID", "Token subject is missing.") from exc
 
 

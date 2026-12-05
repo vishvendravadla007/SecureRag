@@ -154,8 +154,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             checks["qdrant"] = "ok"
             try:
                 await asyncio.to_thread(app.state.vector_store.check_health)
-            except Exception:  # noqa: BLE001 - readiness must never crash
-                logger.warning("Qdrant readiness check failed")
+            except Exception as exc:  # noqa: BLE001 - readiness must never crash
+                status_code = getattr(exc, "status_code", None)
+                if status_code is not None:
+                    logger.warning(
+                        "Qdrant readiness check failed (%s, HTTP %s)",
+                        type(exc).__name__,
+                        status_code,
+                    )
+                else:
+                    logger.warning("Qdrant readiness check failed (%s)", type(exc).__name__)
                 checks["qdrant"] = "error"
 
         healthy = checks["database"] == "ok" and checks["qdrant"] != "error"

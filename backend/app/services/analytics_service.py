@@ -9,11 +9,16 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, date, datetime, time, timedelta
 
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import AuditLog, Conversation, Message, Tenant
-from app.repositories import AuditRepository, DocumentRepository, UserRepository
+from app.models import AuditLog, Conversation, Document, Message, Tenant
+from app.repositories import (
+    AuditRepository,
+    CollectionRepository,
+    DocumentRepository,
+    UserRepository,
+)
 from app.schemas.usage import (
     ActivityEventOut,
     DashboardPayloadOut,
@@ -78,6 +83,7 @@ class AnalyticsService:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
         self.audit_repo = AuditRepository(db)
+        self.collection_repo = CollectionRepository(db)
         self.document_repo = DocumentRepository(db)
         self.user_repo = UserRepository(db)
 
@@ -99,8 +105,41 @@ class AnalyticsService:
         self, tenant_id: uuid.UUID, start: date, end: date
     ) -> list[MetricPointOut]:
         events = await self._query_events(tenant_id, start, end)
+        since = _utc_midnight(start)
+        until = _utc_midnight(end + timedelta(days=1))
+
+        msg_rows = (
+            await self.db.execute(
+                select(Message.created_at, Message.token_count, Message.latency_ms)
+                .join(Conversation, Message.conversation_id == Conversation.id)
+                .where(
+                    Conversation.tenant_id == tenant_id,
+                    Message.role == "assistant",
+                    Message.created_at >= since,
+                    Message.created_at < until,
+                )
+            )
+        ).all()
+
+        doc_rows = (
+            await self.db.execute(
+                select(Document.created_at, Document.file_size).where(
+                    Document.tenant_id == tenant_id,
+                    Document.created_at < until,
+                )
+            )
+        ).all()
+
         by_day: dict[date, dict[str, int]] = {
-            day: {"queries": 0, "successful": 0, "failed": 0} for day in _iter_days(start, end)
+            day: {
+                "queries": 0,
+                "successful": 0,
+                "failed": 0,
+                "tokens": 0,
+                "latency_sum": 0,
+                "latency_count": 0,
+            }
+            for day in _iter_days(start, end)
         }
         for created_at, status in events:
             aware = created_at if created_at.tzinfo else created_at.replace(tzinfo=UTC)
@@ -111,36 +150,73 @@ class AnalyticsService:
                     by_day[day]["failed"] += 1
                 else:
                     by_day[day]["successful"] += 1
+
+        for created_at, token_count, latency_ms in msg_rows:
+            aware = created_at if created_at.tzinfo else created_at.replace(tzinfo=UTC)
+            day = aware.date()
+            if day in by_day:
+                by_day[day]["tokens"] += int(token_count or 0)
+                if latency_ms is not None and latency_ms > 0:
+                    by_day[day]["latency_sum"] += int(latency_ms)
+                    by_day[day]["latency_count"] += 1
+
         return [
             MetricPointOut(
                 date=day.isoformat(),
                 queries=stats["queries"],
                 successful=stats["successful"],
                 failed=stats["failed"],
-                tokens=0,
-                latency_ms=0,
-                storage_gb=0.0,
+                tokens=stats["tokens"],
+                latency_ms=(
+                    round(stats["latency_sum"] / stats["latency_count"])
+                    if stats["latency_count"]
+                    else 0
+                ),
+                storage_gb=round(
+                    sum(
+                        int(size or 0)
+                        for doc_created, size in doc_rows
+                        if (
+                            doc_created if doc_created.tzinfo else doc_created.replace(tzinfo=UTC)
+                        ).date()
+                        <= day
+                    )
+                    / GB,
+                    3,
+                ),
             )
             for day, stats in by_day.items()
         ]
 
-    async def _chat_stats(self, tenant_id: uuid.UUID) -> tuple[int, int, int, int]:
-        """(avg_latency_ms, assistant_count, cited_count, token_sum)."""
-        result = await self.db.execute(
-            select(
-                func.avg(Message.latency_ms),
-                func.count(Message.id),
-                func.coalesce(
-                    func.sum(case((Message.citations.is_not(None), 1), else_=0)),
-                    0,
-                ),
-                func.coalesce(func.sum(Message.token_count), 0),
+    async def _chat_stats(self, tenant_id: uuid.UUID) -> tuple[int, int, int, int, float]:
+        """(avg_latency_ms, assistant_count, cited_count, token_sum, feedback_score)."""
+        rows = (
+            await self.db.execute(
+                select(
+                    Message.latency_ms,
+                    Message.citations,
+                    Message.token_count,
+                    Message.feedback,
+                )
+                .join(Conversation, Message.conversation_id == Conversation.id)
+                .where(Conversation.tenant_id == tenant_id, Message.role == "assistant")
             )
-            .join(Conversation, Message.conversation_id == Conversation.id)
-            .where(Conversation.tenant_id == tenant_id, Message.role == "assistant")
+        ).all()
+        if not rows:
+            return 0, 0, 0, 0, 0.0
+
+        assistant_count = len(rows)
+        latencies = [int(r[0]) for r in rows if r[0] is not None and int(r[0]) > 0]
+        avg_latency = round(sum(latencies) / len(latencies)) if latencies else 0
+        cited_count = sum(1 for r in rows if isinstance(r[1], list) and len(r[1]) > 0)
+        token_sum = sum(int(r[2] or 0) for r in rows)
+        feedbacks = [r[3] for r in rows if r[3] in ("up", "down")]
+        feedback_score = (
+            round(sum(1 for f in feedbacks if f == "up") / len(feedbacks) * 100, 1)
+            if feedbacks
+            else 0.0
         )
-        row = result.one()
-        return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0), int(row[3] or 0)
+        return avg_latency, assistant_count, cited_count, token_sum, feedback_score
 
     async def _model_usage(self, tenant_id: uuid.UUID) -> list[ModelUsageOut]:
         result = await self.db.execute(
@@ -185,6 +261,9 @@ class AnalyticsService:
         prior_week_start = week_start - timedelta(days=7)
 
         documents_total = await self.document_repo.count(tenant.id)
+        documents_ready = await self.document_repo.count_by_status(tenant.id, "ready")
+        documents_failed = await self.document_repo.count_by_status(tenant.id, "failed")
+        collections_total = await self.collection_repo.count(tenant.id)
         documents_week = await self.document_repo.count(tenant.id, since=_utc_midnight(week_start))
         documents_before_week = await self.document_repo.count(
             tenant.id, since=_utc_midnight(prior_week_start)
@@ -201,7 +280,7 @@ class AnalyticsService:
         failed_queries = await self._failed_queries(tenant.id)
 
         storage_bytes = await self.document_repo.total_size(tenant.id)
-        storage_gb = round(storage_bytes / GB, 2)
+        storage_gb = round(storage_bytes / GB, 3)
 
         series = await self._series(tenant.id, week_start, now.date())
 
@@ -218,7 +297,9 @@ class AnalyticsService:
             for entry, actor in audit_rows
         ]
 
-        avg_latency, assistant_count, cited_count, _ = await self._chat_stats(tenant.id)
+        avg_latency, assistant_count, cited_count, _, feedback_score = await self._chat_stats(
+            tenant.id
+        )
         citation_coverage = (
             round(cited_count / assistant_count * 100, 1) if assistant_count else 0.0
         )
@@ -230,6 +311,21 @@ class AnalyticsService:
                     delta=self._delta(documents_week, documents_before_week - documents_week),
                     label="Documents",
                 ),
+                processed_documents=StatCardOut(
+                    value=documents_ready,
+                    delta=0,
+                    label="Processed documents",
+                ),
+                failed_documents=StatCardOut(
+                    value=documents_failed,
+                    delta=0,
+                    label="Failed documents",
+                ),
+                collections=StatCardOut(
+                    value=collections_total,
+                    delta=0,
+                    label="Collections",
+                ),
                 users=StatCardOut(value=members_total, delta=0, label="Members"),
                 queries=StatCardOut(
                     value=queries_total,
@@ -240,7 +336,7 @@ class AnalyticsService:
             ),
             performance=RetrievalPerformanceOut(
                 avg_response_ms=avg_latency,
-                retrieval_accuracy=0.0,  # needs the RAG evaluation harness
+                retrieval_accuracy=feedback_score,
                 citation_coverage=citation_coverage,
                 failed_queries=failed_queries,
             ),
@@ -264,14 +360,14 @@ class AnalyticsService:
             tenant.id, since=_utc_midnight(start)
         )
         storage_bytes = await self.document_repo.total_size(tenant.id)
-        avg_latency, _, _, token_sum = await self._chat_stats(tenant.id)
+        avg_latency, _, _, token_sum, _ = await self._chat_stats(tenant.id)
 
         return UsageMetricsOut(
             total_queries=total_queries,
             tokens_consumed=int(token_sum),
             average_latency_ms=avg_latency,
             documents_processed=documents_processed,
-            storage_used_gb=round(storage_bytes / GB, 2),
+            storage_used_gb=round(storage_bytes / GB, 3),
             storage_quota_gb=10.0,
             api_requests=total_queries,
             series=series,

@@ -13,15 +13,30 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+import time
+from collections.abc import Callable
+from typing import Any, TypeVar
 
+import httpx
 from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from app.core.exceptions import AppError, ServiceNotConfiguredError
 from app.services.rag.base import RetrievedChunk, VectorStore
 
 MEMORY_URL = ":memory:"
+DEFAULT_QDRANT_TIMEOUT = 15.0
+DEFAULT_RETRY_ATTEMPTS = 2
+DEFAULT_RETRY_DELAY = 0.25
+_T = TypeVar("_T")
+_TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 logger = logging.getLogger("securerag.vector_store")
+
+# Filtered retrieval relies on these payload fields. Qdrant applies filters
+# correctly without indexes, but a keyword index keeps tenant-scoped queries
+# fast as the shared collection grows. Index creation is additive and
+# idempotent: collections and vectors are never recreated or deleted.
+PAYLOAD_INDEX_FIELDS = ("tenant_id", "collection_id", "document_id")
 
 
 class VectorDimensionMismatchError(AppError):
@@ -38,6 +53,69 @@ class VectorDimensionMismatchError(AppError):
             "a new collection. Existing vectors were not modified.",
             status_code=503,
         )
+
+
+class VectorDistanceMismatchError(AppError):
+    """Existing collection uses a distance metric other than COSINE.
+
+    This is a read-only guard: no collection is recreated or deleted.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "VECTOR_DISTANCE_MISMATCH",
+            "The vector collection was created with a non-COSINE distance metric. "
+            "Refusing to modify it; configure a compatible collection. "
+            "Existing vectors were not modified.",
+            status_code=503,
+        )
+
+
+def _normalize_qdrant_url(url: str) -> str:
+    clean_url = (url or "").strip().strip('"').strip("'").rstrip("/")
+    if not clean_url:
+        raise ServiceNotConfiguredError(
+            "SERVICE_NOT_CONFIGURED", "QDRANT_URL is not configured."
+        )
+    if clean_url != MEMORY_URL and "://" not in clean_url:
+        clean_url = f"https://{clean_url}"
+    return clean_url
+
+
+def create_qdrant_client(
+    *,
+    url: str,
+    api_key: str = "",
+    timeout: float = DEFAULT_QDRANT_TIMEOUT,
+) -> QdrantClient:
+    """Create a hardened QdrantClient for local memory or Qdrant Cloud HTTPS."""
+    clean_url = _normalize_qdrant_url(url)
+    clean_key = (api_key or "").strip().strip('"').strip("'")
+    if clean_url == MEMORY_URL:
+        return QdrantClient(location=MEMORY_URL)
+    return QdrantClient(
+        url=clean_url,
+        api_key=clean_key or None,
+        timeout=max(1, int(round(timeout))),
+        prefer_grpc=False,
+        check_compatibility=False,
+    )
+
+
+def _is_transient_qdrant_error(exc: Exception) -> bool:
+    """Return True only for transient transport/5xx errors, never 401/403 auth errors."""
+    if isinstance(exc, UnexpectedResponse):
+        return exc.status_code in _TRANSIENT_HTTP_STATUSES
+    return isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+        ),
+    )
 
 
 def _safe_metadata(payload: dict[str, Any]) -> dict[str, Any]:
@@ -97,16 +175,20 @@ def build_tenant_filter(
 class QdrantVectorStore:
     """Implements the :class:`VectorStore` protocol on top of Qdrant."""
 
-    def __init__(self, *, url: str, api_key: str = "", collection: str = "securerag") -> None:
-        if not url:
-            raise ServiceNotConfiguredError(
-                "SERVICE_NOT_CONFIGURED", "QDRANT_URL is not configured."
-            )
-        self._collection = collection or "securerag"
-        if url == MEMORY_URL:
-            self._client = QdrantClient(location=MEMORY_URL)
-        else:
-            self._client = QdrantClient(url=url, api_key=api_key or None)
+    def __init__(
+        self,
+        *,
+        url: str,
+        api_key: str = "",
+        collection: str = "securerag",
+        timeout: float = DEFAULT_QDRANT_TIMEOUT,
+        retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
+        retry_delay: float = DEFAULT_RETRY_DELAY,
+    ) -> None:
+        self._collection = (collection or "").strip() or "securerag"
+        self._client = create_qdrant_client(url=url, api_key=api_key, timeout=timeout)
+        self._retry_attempts = max(1, int(retry_attempts))
+        self._retry_delay = max(0.0, float(retry_delay))
         self._ensured: set[int] = set()
         self._existing_checked = False
 
@@ -153,6 +235,22 @@ class QdrantVectorStore:
             )
         )
 
+    async def set_document_collection(
+        self, *, tenant_id: str, document_id: str, collection_id: str | None
+    ) -> None:
+        """Update ``collection_id`` payload for a document's vectors inside its tenant."""
+        if not await asyncio.to_thread(self._collection_exists):
+            return
+        doc_filter = build_tenant_filter(tenant_id, document_ids=[document_id])
+        await asyncio.to_thread(
+            lambda: self._client.set_payload(
+                collection_name=self._collection,
+                payload={"collection_id": str(collection_id) if collection_id else None},
+                points=models.FilterSelector(filter=doc_filter),
+                wait=True,
+            )
+        )
+
     # -------------------------------------------------------------- searching
     async def search(
         self,
@@ -173,12 +271,14 @@ class QdrantVectorStore:
             extra_filter=extra_filter,
         )
         response = await asyncio.to_thread(
-            lambda: self._client.query_points(
-                collection_name=self._collection,
-                query=vector,
-                limit=top_k,
-                query_filter=query_filter,
-                with_payload=True,
+            lambda: self._call_with_retry(
+                lambda: self._client.query_points(
+                    collection_name=self._collection,
+                    query=vector,
+                    limit=top_k,
+                    query_filter=query_filter,
+                    with_payload=True,
+                )
             )
         )
         results: list[RetrievedChunk] = []
@@ -212,7 +312,7 @@ class QdrantVectorStore:
                 ),
             )
         else:
-            existing_size = self._collection_vector_size()
+            existing_size, existing_distance = self._collection_vector_config()
             if existing_size is not None and existing_size != vector_size:
                 logger.error(
                     "Qdrant collection %s has vector dimension %s but the active "
@@ -222,31 +322,97 @@ class QdrantVectorStore:
                     vector_size,
                 )
                 raise VectorDimensionMismatchError()
+            if (
+                existing_distance is not None
+                and existing_distance != models.Distance.COSINE
+                and str(existing_distance).lower() != "cosine"
+            ):
+                logger.error(
+                    "Qdrant collection %s has distance metric %s instead of COSINE; "
+                    "refusing to write",
+                    self._collection,
+                    existing_distance,
+                )
+                raise VectorDistanceMismatchError()
+        self._ensure_payload_indexes()
         self._ensured.add(vector_size)
         self._existing_checked = True
 
-    def _collection_vector_size(self) -> int | None:
-        """Read the existing collection width without modifying it."""
+    def _ensure_payload_indexes(self) -> None:
+        """Create missing keyword indexes on an existing or new collection.
+
+        Safe to call on every process start: fields already indexed are
+        skipped, and a provider that refuses index creation is logged rather
+        than failing ingestion (search remains correct, only slower).
+        """
+        try:
+            info = self._client.get_collection(self._collection)
+            existing = set((info.payload_schema or {}).keys())
+        except Exception:
+            logger.warning(
+                "Could not read Qdrant payload schema for %s", self._collection, exc_info=True
+            )
+            return
+        for field in PAYLOAD_INDEX_FIELDS:
+            if field in existing:
+                continue
+            try:
+                self._client.create_payload_index(
+                    collection_name=self._collection,
+                    field_name=field,
+                    field_schema=models.PayloadSchemaType.KEYWORD,
+                    wait=True,
+                )
+            except Exception:
+                logger.warning(
+                    "Could not create Qdrant payload index %s on %s",
+                    field,
+                    self._collection,
+                    exc_info=True,
+                )
+
+    def _call_with_retry(self, operation: Callable[[], _T]) -> _T:
+        """Execute an idempotent Qdrant read with bounded transient-error retries."""
+        for attempt in range(1, self._retry_attempts + 1):
+            try:
+                return operation()
+            except Exception as exc:
+                if attempt >= self._retry_attempts or not _is_transient_qdrant_error(exc):
+                    raise
+                if self._retry_delay > 0:
+                    time.sleep(self._retry_delay)
+        raise AssertionError("unreachable")
+
+    def _collection_vector_config(self) -> tuple[int | None, Any]:
+        """Read the existing collection width and distance without modifying it."""
         info = self._client.get_collection(self._collection)
         vectors = info.config.params.vectors
         if isinstance(vectors, dict):
             # Named-vector collections are not created by this application;
             # never guess which vector a write should target.
-            return None
+            return None, None
         size = getattr(vectors, "size", None)
-        return int(size) if size is not None else None
+        distance = getattr(vectors, "distance", None)
+        return (int(size) if size is not None else None), distance
+
+    def _collection_vector_size(self) -> int | None:
+        """Read the existing collection width without modifying it."""
+        size, _ = self._collection_vector_config()
+        return size
 
     def _collection_exists(self) -> bool:
         if self._existing_checked:
             return True
-        exists = self._client.collection_exists(self._collection)
+        exists = self._call_with_retry(
+            lambda: self._client.collection_exists(self._collection)
+        )
         if exists:
             self._existing_checked = True
         return exists
 
     def check_health(self) -> None:
         """Read-only connectivity check used by the readiness probe."""
-        self._client.get_collections()
+        self._call_with_retry(self._client.get_collections)
 
 
 class UnconfiguredVectorStore:
@@ -266,6 +432,11 @@ class UnconfiguredVectorStore:
         raise ServiceNotConfiguredError("SERVICE_NOT_CONFIGURED", "QDRANT_URL is not configured.")
 
     async def delete_document(self, *, tenant_id: str, document_id: str) -> None:
+        return None
+
+    async def set_document_collection(
+        self, *, tenant_id: str, document_id: str, collection_id: str | None
+    ) -> None:
         return None
 
     def check_health(self) -> None:
@@ -288,8 +459,12 @@ class UnconfiguredVectorStore:
 
 __all__ = [
     "MEMORY_URL",
+    "PAYLOAD_INDEX_FIELDS",
     "QdrantVectorStore",
     "UnconfiguredVectorStore",
+    "VectorDimensionMismatchError",
+    "VectorDistanceMismatchError",
     "VectorStore",
     "build_tenant_filter",
+    "create_qdrant_client",
 ]

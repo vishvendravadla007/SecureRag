@@ -16,6 +16,8 @@ import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/common/skeletons";
 import { ErrorState } from "@/components/common/error-state";
 import { useDocument, useDocumentPages } from "@/lib/queries";
+import { downloadDocument } from "@/lib/api/documents";
+import { saveBlob } from "@/lib/download";
 import { cn } from "@/lib/utils";
 import type { Citation } from "@/lib/types";
 
@@ -31,6 +33,21 @@ export function SourcePreview({ citation, onOpenChange }: SourcePreviewProps) {
   const document = useDocument(documentId);
   const [pageIndex, setPageIndex] = React.useState(0);
   const [zoom, setZoom] = React.useState(100);
+  const [downloading, setDownloading] = React.useState(false);
+
+  const handleDownload = async () => {
+    if (!documentId || downloading) return;
+    setDownloading(true);
+    try {
+      const blob = await downloadDocument(documentId);
+      saveBlob(blob, document.data?.name ?? citation?.documentName ?? "document");
+      toast.success("Download started.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Download failed.");
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   React.useEffect(() => {
     if (!citation || !pages.data) return;
@@ -70,7 +87,8 @@ export function SourcePreview({ citation, onOpenChange }: SourcePreviewProps) {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => toast.success("Download started.")}
+                onClick={() => void handleDownload()}
+                disabled={downloading || !documentId}
                 aria-label="Download document"
               >
                 <Download className="h-4 w-4" />

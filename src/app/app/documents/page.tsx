@@ -23,7 +23,8 @@ import {
   useUpdateDocument,
 } from "@/lib/queries";
 import { useDebounce } from "@/hooks/use-client";
-import { DEMO_NOTICE } from "@/lib/mock/utils";
+import { downloadDocument } from "@/lib/api/documents";
+import { saveBlob } from "@/lib/download";
 import type { DocumentRecord } from "@/lib/types";
 import {
   AlertDialog,
@@ -35,6 +36,22 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 
 export default function DocumentsPage() {
   return (
@@ -63,6 +80,19 @@ function DocumentsContent() {
   const [uploadOpen, setUploadOpen] = React.useState(false);
   const [collectionDialogOpen, setCollectionDialogOpen] = React.useState(false);
   const [pendingDelete, setPendingDelete] = React.useState<DocumentRecord | null>(null);
+  const [pendingMove, setPendingMove] = React.useState<DocumentRecord | null>(null);
+  const [targetCollectionId, setTargetCollectionId] = React.useState("");
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(10);
+
+  React.useEffect(() => {
+    const paramCollection = searchParams.get("collection") ?? "all";
+    setFilters((current) =>
+      current.collectionId === paramCollection
+        ? current
+        : { ...current, collectionId: paramCollection },
+    );
+  }, [searchParams]);
 
   const debouncedSearch = useDebounce(filters.search, 300);
   const collections = useCollections();
@@ -93,6 +123,43 @@ function DocumentsContent() {
   };
 
   const visibleDocuments = applyDateFilter(documents.data ?? []);
+  const totalPages = Math.max(1, Math.ceil(visibleDocuments.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const pagedDocuments = visibleDocuments.slice(
+    (currentPage - 1) * pageSize,
+    currentPage * pageSize,
+  );
+  const rangeStart = visibleDocuments.length === 0 ? 0 : (currentPage - 1) * pageSize + 1;
+  const rangeEnd = Math.min(currentPage * pageSize, visibleDocuments.length);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [filters, pageSize]);
+  const hasActiveFilters = Boolean(
+    filters.search ||
+      filters.collectionId !== "all" ||
+      filters.department !== "all" ||
+      filters.classification !== "all" ||
+      filters.fileType !== "all" ||
+      filters.status !== "all" ||
+      filters.uploaded !== "any",
+  );
+
+  const openMoveDialog = (document: DocumentRecord) => {
+    setPendingMove(document);
+    setTargetCollectionId(document.collectionId ?? "");
+  };
+
+  const handleMove = () => {
+    if (!pendingMove || !targetCollectionId) return;
+    updateDocument.mutate([pendingMove.id, { collectionId: targetCollectionId }], {
+      onSuccess: () => {
+        toast.success(`Moved “${pendingMove.name}” to selected collection.`);
+        setPendingMove(null);
+      },
+      onError: (error) => toast.error(error.message || "Could not move document."),
+    });
+  };
 
   const handleDelete = () => {
     if (!pendingDelete) return;
@@ -110,6 +177,16 @@ function DocumentsContent() {
       [document.id, { status: "archived" }],
       { onSuccess: () => toast.success(`“${document.name}” archived.`) },
     );
+  };
+
+  const handleDownload = async (document: DocumentRecord) => {
+    try {
+      const blob = await downloadDocument(document.id);
+      saveBlob(blob, document.name);
+      toast.success("Download started.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Download failed.");
+    }
   };
 
   return (
@@ -148,22 +225,24 @@ function DocumentsContent() {
           </div>
         ) : (
           <DocumentTable
-            documents={visibleDocuments}
+            documents={pagedDocuments}
             isPending={documents.isPending}
             onDelete={setPendingDelete}
             onArchive={handleArchive}
+            onDownload={(document) => void handleDownload(document)}
+            onAssignCollection={openMoveDialog}
             emptyState={
               <div className="p-6">
                 <EmptyState
                   icon={FileText}
-                  title={filters.search || filters.status !== "all" ? "No matching documents" : "No documents yet"}
+                  title={hasActiveFilters ? "No matching documents" : "No documents yet"}
                   description={
-                    filters.search || filters.status !== "all"
+                    hasActiveFilters
                       ? "Try adjusting your search or clearing the active filters."
                       : "Upload your organization's first document to start building your knowledge base."
                   }
                   action={
-                    filters.search || filters.status !== "all" ? (
+                    hasActiveFilters ? (
                       <Button variant="outline" onClick={() => setFilters({ ...emptyFilterState })}>
                         Clear filters
                       </Button>
@@ -181,7 +260,54 @@ function DocumentsContent() {
         )}
       </div>
 
-      <p className="text-xs text-muted-foreground">{DEMO_NOTICE}</p>
+      {visibleDocuments.length > 0 ? (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card px-4 py-3 text-sm"
+          aria-label="Documents pagination"
+        >
+          <p className="text-muted-foreground tabular-nums">
+            Showing <span className="font-medium text-foreground">{rangeStart}</span>–
+            <span className="font-medium text-foreground">{rangeEnd}</span> of{" "}
+            <span className="font-medium text-foreground">{visibleDocuments.length}</span> documents
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              value={String(pageSize)}
+              onValueChange={(value) => setPageSize(Number(value))}
+            >
+              <SelectTrigger className="h-8 w-[110px] text-xs" aria-label="Rows per page">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="10">10 / page</SelectItem>
+                <SelectItem value="20">20 / page</SelectItem>
+                <SelectItem value="50">50 / page</SelectItem>
+              </SelectContent>
+            </Select>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={currentPage <= 1}
+              aria-label="Previous page"
+            >
+              Previous
+            </Button>
+            <span className="px-2 text-xs tabular-nums text-muted-foreground">
+              Page {currentPage} of {totalPages}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              disabled={currentPage >= totalPages}
+              aria-label="Next page"
+            >
+              Next
+            </Button>
+          </div>
+        </div>
+      ) : null}
 
       <UploadDialog
         open={uploadOpen}
@@ -189,6 +315,52 @@ function DocumentsContent() {
         onUploaded={() => void documents.refetch()}
       />
       <CreateCollectionDialog open={collectionDialogOpen} onOpenChange={setCollectionDialogOpen} />
+
+      <Dialog
+        open={Boolean(pendingMove)}
+        onOpenChange={(open) => {
+          if (!open) setPendingMove(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Move to collection</DialogTitle>
+            <DialogDescription>
+              Assign “{pendingMove?.name}” to a collection in your organization.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-2">
+            <Label htmlFor="move-doc-collection">Destination collection</Label>
+            <Select value={targetCollectionId} onValueChange={setTargetCollectionId}>
+              <SelectTrigger id="move-doc-collection" aria-label="Destination collection">
+                <SelectValue placeholder="Select a collection" />
+              </SelectTrigger>
+              <SelectContent>
+                {(collections.data ?? []).map((collection) => (
+                  <SelectItem key={collection.id} value={collection.id}>
+                    {collection.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPendingMove(null)}>
+              Cancel
+            </Button>
+            <Button
+              disabled={
+                !targetCollectionId ||
+                targetCollectionId === pendingMove?.collectionId ||
+                updateDocument.isPending
+              }
+              onClick={handleMove}
+            >
+              {updateDocument.isPending ? "Moving…" : "Move document"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog
         open={Boolean(pendingDelete)}

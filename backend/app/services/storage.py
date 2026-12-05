@@ -18,18 +18,89 @@ provider credentials, endpoints and object paths never reach clients or logs.
 from __future__ import annotations
 
 import asyncio
+import io
+import logging
 import re
 import threading
 import uuid
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from app.core.config import Settings
 from app.core.exceptions import AppError, ServiceNotConfiguredError
 from app.services.ingestion.processor import file_extension
 
+logger = logging.getLogger("securerag.storage")
+
 _SUFFIX_RE = re.compile(r"^[a-z0-9]{1,16}$")
+_B2_HOST_REGION_RE = re.compile(r"^s3\.([a-z0-9-]+)\.backblazeb2\.com$", re.IGNORECASE)
 _NOT_FOUND_CODES = {"404", "NoSuchKey", "NotFound", "NoSuchBucket"}
+_AUTH_ERROR_CODES = {
+    "AccessDenied",
+    "InvalidAccessKeyId",
+    "SignatureDoesNotMatch",
+    "ExpiredToken",
+}
+_DEFAULT_S3_TIMEOUT_SECONDS = 30.0
+_MULTIPART_THRESHOLD_BYTES = 16 * 1024 * 1024
+_MULTIPART_CHUNK_BYTES = 8 * 1024 * 1024
+
+MEDIA_TYPES_BY_EXTENSION: dict[str, str] = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "txt": "text/plain; charset=utf-8",
+    "md": "text/markdown; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
+    "json": "application/json",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+
+
+def resolve_media_type(file_name: str, content_type: str | None = None) -> str:
+    """Resolve a safe MIME Content-Type from explicit upload header or extension."""
+    cleaned = (content_type or "").split(";", 1)[0].strip().lower()
+    if cleaned and "/" in cleaned and not any(ch.isspace() for ch in cleaned):
+        return (content_type or "").strip() if cleaned.startswith("text/") else cleaned
+    return MEDIA_TYPES_BY_EXTENSION.get(file_extension(file_name), "application/octet-stream")
+
+
+def _normalize_endpoint(endpoint: str) -> str:
+    """Return a validated HTTPS/HTTP S3 endpoint boto3 accepts.
+
+    Backblaze B2 (and some other S3-compatible providers) reject endpoints
+    without a scheme, so a bare ``s3.us-west-004.backblazeb2.com`` is upgraded
+    to ``https://…``. Trailing slashes are removed because boto3 signs the
+    path itself.
+    """
+    endpoint = (endpoint or "").strip().strip('"').strip("'")
+    if not endpoint:
+        return ""
+    if "://" not in endpoint:
+        endpoint = f"https://{endpoint}"
+    endpoint = endpoint.rstrip("/")
+    parsed = urlsplit(endpoint)
+    if (
+        parsed.scheme.lower() not in {"https", "http"}
+        or not parsed.netloc
+        or not parsed.hostname
+        or any(ch.isspace() for ch in endpoint)
+    ):
+        raise ServiceNotConfiguredError(
+            "SERVICE_NOT_CONFIGURED",
+            "STORAGE_ENDPOINT_URL is invalid.",
+        )
+    return endpoint
+
+
+def _infer_b2_region(endpoint_url: str) -> str:
+    """Infer Backblaze B2 region from ``https://s3.<region>.backblazeb2.com``."""
+    if not endpoint_url:
+        return ""
+    host = urlsplit(endpoint_url).hostname or ""
+    match = _B2_HOST_REGION_RE.fullmatch(host)
+    return match.group(1).lower() if match else ""
 
 
 class StorageError(AppError):
@@ -48,6 +119,7 @@ class Storage(Protocol):
         document_id: uuid.UUID | str,
         file_name: str,
         content: bytes,
+        content_type: str | None = None,
     ) -> str:
         """Persist bytes under a server-generated tenant-scoped key."""
         ...
@@ -96,6 +168,7 @@ class LocalStorage:
         document_id: uuid.UUID | str,
         file_name: str,
         content: bytes,
+        content_type: str | None = None,
     ) -> str:
         tenant = _identifier(tenant_id)
         document = _identifier(document_id)
@@ -180,6 +253,7 @@ class S3Storage:
         region: str = "",
         access_key_id: str = "",
         secret_access_key: str = "",
+        timeout: float = _DEFAULT_S3_TIMEOUT_SECONDS,
         client: Any | None = None,
     ) -> None:
         self.bucket = (bucket or "").strip()
@@ -194,10 +268,11 @@ class S3Storage:
                 "STORAGE_ACCESS_KEY_ID and STORAGE_SECRET_ACCESS_KEY "
                 "must be configured together.",
             )
-        self.endpoint_url = (endpoint_url or "").strip()
-        self.region = (region or "").strip()
+        self.endpoint_url = _normalize_endpoint(endpoint_url)
+        self.region = (region or "").strip() or _infer_b2_region(self.endpoint_url)
         self._access_key_id = (access_key_id or "").strip()
         self._secret_access_key = (secret_access_key or "").strip()
+        self._timeout = max(1.0, float(timeout))
         self._client = client
         self._client_lock = threading.Lock()
 
@@ -205,8 +280,19 @@ class S3Storage:
         return f"S3Storage(bucket={self.bucket!r})"
 
     def _build_client(self) -> Any:
+        if (
+            self.endpoint_url
+            and "backblazeb2.com" in self.endpoint_url.lower()
+            and not self._access_key_id
+        ):
+            raise ServiceNotConfiguredError(
+                "SERVICE_NOT_CONFIGURED",
+                "STORAGE_ACCESS_KEY_ID and STORAGE_SECRET_ACCESS_KEY "
+                "are required for Backblaze B2.",
+            )
         try:
             import boto3
+            from botocore.config import Config
         except ImportError:
             raise ServiceNotConfiguredError(
                 "SERVICE_NOT_CONFIGURED",
@@ -220,6 +306,20 @@ class S3Storage:
         if self._access_key_id:
             options["aws_access_key_id"] = self._access_key_id
             options["aws_secret_access_key"] = self._secret_access_key
+        # Backblaze B2, R2 and MinIO expect path-style URLs on a custom
+        # endpoint. SigV4 is mandatory. Newer botocore versions add CRC32
+        # checksum headers by default, which B2 rejects with
+        # "Unsupported header 'x-amz-checksum-crc32'"; only send/validate
+        # checksums when the operation actually requires them.
+        options["config"] = Config(
+            signature_version="s3v4",
+            connect_timeout=min(10.0, self._timeout),
+            read_timeout=self._timeout,
+            retries={"max_attempts": 2, "mode": "standard"},
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+            s3={"addressing_style": "path" if self.endpoint_url else "auto"},
+        )
         try:
             return boto3.client(**options)
         except Exception:
@@ -247,8 +347,8 @@ class S3Storage:
             return await asyncio.to_thread(getattr(client, method), **kwargs)
         except ServiceNotConfiguredError:
             raise
-        except Exception:
-            raise StorageError() from None
+        except Exception as exc:
+            raise _map_storage_error(method, exc) from None
 
     async def save(
         self,
@@ -257,13 +357,50 @@ class S3Storage:
         document_id: uuid.UUID | str,
         file_name: str,
         content: bytes,
+        content_type: str | None = None,
     ) -> str:
-        key = self._key(tenant_id, document_id, file_name)
+        tenant = _identifier(tenant_id)
+        document = _identifier(document_id)
+        key = f"{tenant}/{_object_name(document, file_name)}"
+        resolved_content_type = resolve_media_type(file_name, content_type)
+        metadata = {"tenant_id": tenant, "document_id": document}
+        client = await asyncio.to_thread(self._client_instance)
+
+        if len(content) >= _MULTIPART_THRESHOLD_BYTES and hasattr(client, "upload_fileobj"):
+            try:
+                from boto3.s3.transfer import TransferConfig
+
+                transfer_config = TransferConfig(
+                    multipart_threshold=_MULTIPART_THRESHOLD_BYTES,
+                    multipart_chunksize=_MULTIPART_CHUNK_BYTES,
+                )
+            except ImportError:
+                transfer_config = None
+            stream = io.BytesIO(content)
+            extra_args: dict[str, Any] = {
+                "ContentType": resolved_content_type,
+                "Metadata": metadata,
+            }
+            try:
+                kwargs: dict[str, Any] = {"ExtraArgs": extra_args}
+                if transfer_config is not None:
+                    kwargs["Config"] = transfer_config
+                await asyncio.to_thread(
+                    client.upload_fileobj, stream, self.bucket, key, **kwargs
+                )
+                return key
+            except ServiceNotConfiguredError:
+                raise
+            except Exception as exc:
+                raise _map_storage_error("upload_fileobj", exc) from None
+
         await self._call(
             "put_object",
             Bucket=self.bucket,
             Key=key,
             Body=content,
+            ContentType=resolved_content_type,
+            Metadata=metadata,
         )
         return key
 
@@ -276,10 +413,17 @@ class S3Storage:
             raise StorageError("The stored document could not be read.")
 
         def _read_body() -> bytes:
-            data = body.read() if hasattr(body, "read") else body
-            if not isinstance(data, (bytes, bytearray)):
-                raise StorageError("The stored document could not be read.")
-            return bytes(data)
+            try:
+                data = body.read() if hasattr(body, "read") else body
+                if not isinstance(data, (bytes, bytearray)):
+                    raise StorageError("The stored document could not be read.")
+                return bytes(data)
+            finally:
+                if hasattr(body, "close"):
+                    try:
+                        body.close()
+                    except Exception:
+                        pass
 
         try:
             return await asyncio.to_thread(_read_body)
@@ -304,17 +448,45 @@ class S3Storage:
         except Exception as exc:
             if _is_not_found(exc):
                 return False
-            raise StorageError("The stored document could not be checked.") from None
+            raise _map_storage_error("head_object", exc) from None
         return True
 
 
-def _is_not_found(exc: Exception) -> bool:
+def _extract_s3_error(exc: Exception) -> tuple[str, int | None]:
     response = getattr(exc, "response", None)
     if isinstance(response, dict):
         error = response.get("Error")
         code = str(error.get("Code", "")) if isinstance(error, dict) else ""
         metadata = response.get("ResponseMetadata")
         status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
+        return code, (int(status) if status is not None else None)
+    return "", None
+
+
+def _map_storage_error(method: str, exc: Exception) -> StorageError:
+    code, status = _extract_s3_error(exc)
+    logger.warning(
+        "S3 storage %s failed (%s, code=%s, status=%s)",
+        method,
+        type(exc).__name__,
+        code or "-",
+        status if status is not None else "-",
+    )
+    if code == "NoSuchBucket":
+        return StorageError("Configured storage bucket was not found.")
+    if code in _AUTH_ERROR_CODES or status in {401, 403}:
+        return StorageError("Storage authentication or bucket access failed.")
+    if code in _NOT_FOUND_CODES or status == 404 or isinstance(exc, FileNotFoundError):
+        return StorageError("The stored document was not found in storage.")
+    name = type(exc).__name__.lower()
+    if "timeout" in name or "endpointconnection" in name or isinstance(exc, TimeoutError):
+        return StorageError("Document storage service could not be reached.")
+    return StorageError("The document storage operation failed.")
+
+
+def _is_not_found(exc: Exception) -> bool:
+    code, status = _extract_s3_error(exc)
+    if code or status is not None:
         return code in _NOT_FOUND_CODES or status == 404
     return isinstance(exc, FileNotFoundError)
 
@@ -339,6 +511,7 @@ class UnconfiguredStorage:
         document_id: uuid.UUID | str,
         file_name: str,
         content: bytes,
+        content_type: str | None = None,
     ) -> str:
         self._raise()
 
@@ -364,6 +537,7 @@ def get_storage(settings: Settings) -> Storage:
             region=settings.storage_region,
             access_key_id=settings.storage_access_key_id,
             secret_access_key=settings.storage_secret_access_key,
+            timeout=settings.storage_timeout_seconds,
         )
     raise ServiceNotConfiguredError(
         "SERVICE_NOT_CONFIGURED",
@@ -381,10 +555,12 @@ def build_storage(settings: Settings) -> Storage:
 
 __all__ = [
     "LocalStorage",
+    "MEDIA_TYPES_BY_EXTENSION",
     "S3Storage",
     "Storage",
     "StorageError",
     "UnconfiguredStorage",
     "build_storage",
     "get_storage",
+    "resolve_media_type",
 ]

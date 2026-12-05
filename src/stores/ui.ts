@@ -23,7 +23,10 @@ export const useUIStore = create<UIState>()(
       sidebarCollapsed: false,
       mobileSidebarOpen: false,
       commandPaletteOpen: false,
-      activeOrganizationId: "org_acme",
+      // Never default to a demo tenant: the session's organization is adopted
+      // after login/`/auth/me`, and the API client only sends a hint that is
+      // present in the authenticated organization list.
+      activeOrganizationId: "",
       role: "owner",
       toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
       setSidebarCollapsed: (value) => set({ sidebarCollapsed: value }),

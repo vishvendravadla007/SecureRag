@@ -34,3 +34,10 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 .neon
+
+# QA harness runtime deps and generated artifacts
+/qa/node_modules/
+/qa/report/
+/qa/results/
+/qa/shots/
+/qa/tmp/

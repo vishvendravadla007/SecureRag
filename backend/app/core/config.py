@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from urllib.parse import parse_qsl, urlencode
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_JWT_SECRET_WARNING = (
@@ -16,6 +16,17 @@ DEFAULT_JWT_SECRET_WARNING = (
 # public OpenAI-compatible endpoint — never a secret; override with LLM_BASE_URL
 # to target any other OpenAI-compatible server (local or self-hosted).
 DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
+
+
+def _strip_paste_artifacts(value: str, *, var_prefix: str = "") -> str:
+    """Remove accidental quotes, whitespace or ``VAR=`` prefixes from dashboard copies."""
+    cleaned = (value or "").strip()
+    for _ in range(2):
+        if var_prefix and cleaned[: len(var_prefix)].upper() == var_prefix:
+            cleaned = cleaned.split("=", 1)[1].strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+            cleaned = cleaned[1:-1].strip()
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -77,6 +88,7 @@ class Settings(BaseSettings):
     qdrant_url: str = ""
     qdrant_api_key: str = Field(default="", repr=False)
     qdrant_collection: str = "securerag"
+    qdrant_timeout_seconds: float = Field(default=15.0, ge=1, le=120)
     embedding_provider: str = "hashing"
     embedding_model: str = ""
     embedding_dim: int = Field(default=384, ge=8, le=8192)
@@ -90,6 +102,7 @@ class Settings(BaseSettings):
     storage_region: str = ""
     storage_access_key_id: str = Field(default="", repr=False)
     storage_secret_access_key: str = Field(default="", repr=False)
+    storage_timeout_seconds: float = Field(default=30.0, ge=1, le=300)
     max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
     llm_provider: str = ""
     llm_api_key: str = Field(default="", repr=False)
@@ -215,6 +228,41 @@ class Settings(BaseSettings):
             raise ValueError("STORAGE_PROVIDER must be local or s3")
         return normalized
 
+    @field_validator("qdrant_url")
+    @classmethod
+    def _normalize_qdrant_url(cls, value: str) -> str:
+        url = _strip_paste_artifacts(value, var_prefix="QDRANT_URL=").rstrip("/")
+        if not url or url == ":memory:":
+            return url
+        if "://" not in url:
+            url = f"https://{url}"
+        return url
+
+    @field_validator("qdrant_api_key")
+    @classmethod
+    def _normalize_qdrant_api_key(cls, value: str) -> str:
+        return _strip_paste_artifacts(value, var_prefix="QDRANT_API_KEY=")
+
+    @field_validator("qdrant_collection")
+    @classmethod
+    def _normalize_qdrant_collection(cls, value: str) -> str:
+        return _strip_paste_artifacts(value) or "securerag"
+
+    @field_validator("llm_api_key")
+    @classmethod
+    def _normalize_llm_api_key(cls, value: str) -> str:
+        return _strip_paste_artifacts(value, var_prefix="LLM_API_KEY=")
+
+    @field_validator("llm_model")
+    @classmethod
+    def _normalize_llm_model(cls, value: str) -> str:
+        return _strip_paste_artifacts(value, var_prefix="LLM_MODEL=")
+
+    @field_validator("llm_base_url")
+    @classmethod
+    def _normalize_llm_base_url(cls, value: str) -> str:
+        return _strip_paste_artifacts(value, var_prefix="LLM_BASE_URL=").rstrip("/")
+
     @field_validator(
         "storage_bucket",
         "storage_endpoint_url",
@@ -223,8 +271,12 @@ class Settings(BaseSettings):
         "storage_secret_access_key",
     )
     @classmethod
-    def _strip_storage_option(cls, value: str) -> str:
-        return (value or "").strip()
+    def _strip_storage_option(cls, value: str, info: ValidationInfo) -> str:
+        prefix = f"{info.field_name.upper()}=" if info.field_name else ""
+        cleaned = _strip_paste_artifacts(value, var_prefix=prefix)
+        if info.field_name == "storage_endpoint_url":
+            return cleaned.rstrip("/")
+        return cleaned
 
     @property
     def cors_origins_list(self) -> list[str]:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from app.api.v1.api_keys import api_keys_router
-from app.api.v1.audit import audit_router
+from app.api.v1.audit import audit_router, notifications_router
 from app.api.v1.auth import auth_router
 from app.api.v1.chat import chat_router
 from app.api.v1.collections import collections_router
@@ -25,6 +25,7 @@ api_router.include_router(documents_router)
 api_router.include_router(collections_router)
 api_router.include_router(chat_router)
 api_router.include_router(audit_router)
+api_router.include_router(notifications_router)
 api_router.include_router(api_keys_router)
 api_router.include_router(usage_router)
 api_router.include_router(settings_router)

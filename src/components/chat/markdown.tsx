@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy, Terminal } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { copyToClipboard } from "@/lib/clipboard";
 
 function CodeBlock({ className, children }: React.HTMLAttributes<HTMLElement>) {
   const [copied, setCopied] = React.useState(false);
@@ -12,7 +13,8 @@ function CodeBlock({ className, children }: React.HTMLAttributes<HTMLElement>) {
   const code = String(children).replace(/\n$/, "");
 
   const copy = async () => {
-    await navigator.clipboard.writeText(code);
+    const ok = await copyToClipboard(code);
+    if (!ok) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1600);
   };

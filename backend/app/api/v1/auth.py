@@ -27,9 +27,11 @@ from app.core.exceptions import AppError
 from app.models import User
 from app.schemas.auth import (
     AcceptInviteIn,
+    ChangePasswordIn,
     ForgotPasswordIn,
     ForgotPasswordOut,
     LoginIn,
+    ProfileUpdateIn,
     RegisterIn,
     ResetPasswordIn,
     SessionOut,
@@ -145,6 +147,51 @@ async def me(
     return await auth_service.build_session(db, user, settings, tenant)
 
 
+@auth_router.patch("/profile", response_model=SessionOut, summary="Update current user profile")
+async def update_profile(
+    payload: ProfileUpdateIn,
+    request: Request,
+    user: CurrentUser,
+    tenant: CurrentTenant,
+    db: DbSession,
+    settings: AppSettings,
+) -> SessionOut:
+    ip_address, user_agent = client_context(request)
+    return await auth_service.update_profile(
+        db,
+        settings,
+        user,
+        tenant,
+        payload,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+
+@auth_router.post(
+    "/change-password",
+    response_model=OkResponse,
+    summary="Change current user password",
+)
+async def change_password(
+    payload: ChangePasswordIn,
+    request: Request,
+    user: CurrentUser,
+    tenant: CurrentTenant,
+    db: DbSession,
+) -> OkResponse:
+    ip_address, user_agent = client_context(request)
+    await auth_service.change_password(
+        db,
+        user,
+        tenant,
+        payload,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+    return OkResponse()
+
+
 @auth_router.post("/logout", status_code=204, summary="Clear the session cookies")
 async def logout(
     request: Request,
@@ -249,10 +296,11 @@ async def oauth_start(
             status_code=501,
         )
     state = secrets.token_urlsafe(24)
-    # store state in a short-lived cookie for validation on callback
+    # Bind the CSRF state cookie to the specific OAuth provider so a state
+    # minted for one provider cannot be replayed against another callback.
     response.set_cookie(
         key="oauth_state",
-        value=state,
+        value=f"{provider}:{state}",
         max_age=600,
         httponly=True,
         secure=settings.cookie_secure,
@@ -281,13 +329,14 @@ async def oauth_callback(
     if error:
         raise AppError(
             "OAUTH_DENIED",
-            f"OAuth provider returned an error: {error}",
+            "OAuth authentication was denied or cancelled by the provider.",
             status_code=400,
         )
     if not code or not state:
         raise AppError("OAUTH_INVALID_REQUEST", "Missing code or state.", status_code=400)
     stored_state = request.cookies.get("oauth_state")
-    if not stored_state or stored_state != state:
+    expected_state = f"{provider}:{state}"
+    if not stored_state or not secrets.compare_digest(stored_state, expected_state):
         raise AppError("OAUTH_STATE_INVALID", "OAuth state validation failed.", status_code=400)
     if not oauth_service.is_configured(settings, provider):
         raise AppError(
@@ -304,9 +353,19 @@ async def oauth_callback(
         refresh_token=session.refresh_token,
         tenant_id=_cookie_tenant(session),
     )
-    # clear state cookie
-    response.delete_cookie("oauth_state", path="/")
-    frontend = settings.frontend_url or "http://localhost:3000"
+    # Clear state cookie with matching attributes
+    response.delete_cookie(
+        "oauth_state",
+        path="/",
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="lax",
+    )
+    cors_fallback = next(
+        (origin for origin in settings.cors_origins_list if origin != "*"),
+        "http://localhost:3000",
+    )
+    frontend = settings.frontend_url or cors_fallback
     response.status_code = 302
     response.headers["Location"] = f"{frontend.rstrip('/')}/app/dashboard"
     return response

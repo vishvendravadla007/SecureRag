@@ -17,11 +17,25 @@ export type AuditAction =
   | "LOGOUT"
   | "DOCUMENT_UPLOAD"
   | "DOCUMENT_VIEW"
+  | "DOCUMENT_UPDATE"
+  | "DOCUMENT_INDEXED"
+  | "DOCUMENT_DOWNLOAD"
   | "DOCUMENT_DELETE"
+  | "INGESTION_FAILED"
   | "QUERY"
   | "USER_INVITED"
+  | "USER_ACTIVATED"
+  | "USER_REMOVED"
   | "PERMISSION_CHANGED"
-  | "API_KEY_CREATED";
+  | "API_KEY_CREATED"
+  | "API_KEY_ROTATED"
+  | "API_KEY_REVOKED"
+  | "COLLECTION_CREATE"
+  | "COLLECTION_UPDATE"
+  | "COLLECTION_DELETE"
+  | "SETTINGS_UPDATED"
+  | "PASSWORD_CHANGED"
+  | "TENANT_RENAMED";
 
 export type TimeRange = "7d" | "30d" | "90d";
 
@@ -59,6 +73,10 @@ export interface Collection {
   name: string;
   description: string;
   documentCount: number;
+  readyCount?: number;
+  processingCount?: number;
+  failedCount?: number;
+  storageBytes?: number;
   owner: string;
   updatedAt: string;
   visibility: "everyone" | "members" | "restricted";
@@ -170,9 +188,22 @@ export interface UsageMetrics {
 
 export interface DashboardStats {
   documents: { value: number; delta: number; label: string };
+  processedDocuments?: { value: number; delta: number; label: string };
+  failedDocuments?: { value: number; delta: number; label: string };
+  collections?: { value: number; delta: number; label: string };
   users: { value: number; delta: number; label: string };
   queries: { value: number; delta: number; label: string };
   storage: { value: number; quota: number; label: string };
+}
+
+export interface NotificationItem {
+  id: ID;
+  title: string;
+  detail: string;
+  kind: "document" | "user" | "api_key" | "security" | "system";
+  status: "success" | "failure";
+  timestamp: string;
+  href: string;
 }
 
 export interface RetrievalPerformance {
@@ -195,7 +226,6 @@ export interface SecurityStatusItem {
   label: string;
   status: "active" | "attention" | "inactive";
   detail: string;
-  demo: boolean;
 }
 
 export type PermissionKey =
@@ -213,7 +243,7 @@ export type PermissionMatrix = Record<PermissionKey, Record<Role, boolean>>;
 export interface SettingsGeneral {
   organizationName: string;
   description: string;
-  defaultCollectionId: ID;
+  defaultCollectionId: ID | null;
   supportEmail: string;
 }
 

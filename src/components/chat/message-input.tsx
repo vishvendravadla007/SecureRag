@@ -11,6 +11,7 @@ interface MessageInputProps {
   onChange: (value: string) => void;
   onSubmit: () => void;
   onStop: () => void;
+  onAttach?: () => void;
   generating: boolean;
   disabled?: boolean;
 }
@@ -20,6 +21,7 @@ export function MessageInput({
   onChange,
   onSubmit,
   onStop,
+  onAttach,
   generating,
   disabled,
 }: MessageInputProps) {
@@ -56,11 +58,13 @@ export function MessageInput({
       <div className="flex items-center justify-between gap-2 px-1 pt-1">
         <div className="flex items-center gap-1.5">
           <Button
+            type="button"
             variant="ghost"
             size="icon"
             className="h-8 w-8 text-muted-foreground"
             aria-label="Attach a file"
-            onClick={() => undefined}
+            disabled={disabled || generating || !onAttach}
+            onClick={() => onAttach?.()}
           >
             <Paperclip className="h-4 w-4" />
           </Button>

@@ -31,4 +31,4 @@ export async function latency(min = 350, max = 750): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export const DEMO_NOTICE = "Demo data — backend not connected";
+export const DEMO_NOTICE = "Demo data - backend not connected";

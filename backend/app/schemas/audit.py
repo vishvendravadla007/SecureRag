@@ -19,3 +19,13 @@ class AuditEventOut(APIModel):
     status: Literal["success", "failure"] = "success"
     user_agent: str = ""
     metadata: dict[str, Any] = {}
+
+
+class NotificationOut(APIModel):
+    id: str
+    title: str
+    detail: str
+    kind: Literal["document", "user", "api_key", "security", "system"] = "system"
+    status: Literal["success", "failure"] = "success"
+    timestamp: UTCDateTime
+    href: str = "/app/dashboard"

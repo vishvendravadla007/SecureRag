@@ -6,7 +6,7 @@ import pytest
 
 from app.core.exceptions import AppError
 from app.services.ingestion.processor import FileDocumentProcessor, file_extension, is_supported
-from tests.builders import minimal_docx, minimal_pdf
+from tests.builders import minimal_docx, minimal_docx_blocks, minimal_pdf
 
 
 @pytest.fixture
@@ -61,6 +61,44 @@ async def test_docx_extraction(processor):
     assert "24 hours" in segments[0].text
 
 
+async def test_docx_table_only_extraction(processor):
+    """Tables are content too: a table-only DOCX must not be rejected."""
+    content = minimal_docx_blocks(
+        [
+            [
+                ["Control", "Owner", "Frequency"],
+                ["Access review", "Security", "Quarterly"],
+                ["Backup restore test", "Platform", "Monthly"],
+            ]
+        ]
+    )
+    segments = await processor.process(
+        document_id="doc-table", file_name="controls.docx", content=content
+    )
+    assert len(segments) == 1
+    text = segments[0].text
+    assert "Access review | Security | Quarterly" in text
+    assert "Backup restore test | Platform | Monthly" in text
+
+
+async def test_docx_paragraphs_and_tables_keep_body_order(processor):
+    content = minimal_docx_blocks(
+        [
+            "Before the table.",
+            [["Header A", "Header B"], ["Value A", "Value B"]],
+            "After the table.",
+        ]
+    )
+    segments = await processor.process(
+        document_id="doc-order", file_name="ordered.docx", content=content
+    )
+    text = segments[0].text
+    before = text.index("Before the table.")
+    table = text.index("Header A | Header B")
+    after = text.index("After the table.")
+    assert before < table < after
+
+
 async def test_unsupported_extension_is_rejected(processor):
     with pytest.raises(AppError) as excinfo:
         await processor.process(document_id="doc-5", file_name="malware.exe", content=b"MZ")
@@ -99,3 +137,17 @@ def test_file_extension_and_support_matrix():
     assert is_supported("README", "text/plain")
     assert not is_supported("setup.exe")
     assert not is_supported("README", "application/pdf")
+
+
+async def test_csv_extraction_preserves_rows_and_metadata(processor):
+    csv_bytes = b"control,owner,cadence\nMFA,Security,Quarterly\nBackups,Platform,Daily\n"
+    segments = await processor.process(
+        document_id="doc-csv", file_name="controls.csv", content=csv_bytes
+    )
+    assert len(segments) == 1
+    assert "MFA,Security,Quarterly" in segments[0].text
+    assert segments[0].metadata == {
+        "document_id": "doc-csv",
+        "filename": "controls.csv",
+        "page": 1,
+    }
