@@ -26,27 +26,30 @@ import { StatCardsSkeleton, CardSkeleton } from "@/components/common/skeletons";
 import { ErrorState } from "@/components/common/error-state";
 import { SecurityIndicator } from "@/components/common/security-indicators";
 import { useCollections, useDashboard } from "@/lib/queries";
-import { USE_MOCKS } from "@/lib/api/client";
+import { ApiError, USE_MOCKS } from "@/lib/api/client";
 import { formatNumber, greetingFor, greetingName, timeAgo } from "@/lib/utils";
 import { useAuthStore } from "@/stores/ui";
+
+function dashboardErrorDescription(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status >= 500) {
+      return `The analytics service returned a server error (${error.status}). Try again in a moment.`;
+    }
+    if (error.status === 401 || error.status === 403) {
+      return "Your workspace session could not access analytics. Refresh or sign in again.";
+    }
+    if (error.status > 0) {
+      return `${error.message} (HTTP ${error.status}).`;
+    }
+  }
+  return "The analytics service didn't respond in time (it may still be waking up). Your data is safe — try again in a moment.";
+}
 
 export default function DashboardPage() {
   const router = useRouter();
   const user = useAuthStore((state) => state.user);
-  const { data, isPending, isError, refetch } = useDashboard();
+  const { data, isPending, isError, isFetching, error, refetch } = useDashboard();
   const collections = useCollections();
-
-  if (isError) {
-    return (
-      <div className="p-6">
-        <ErrorState
-          title="We couldn't load your dashboard"
-          description="The analytics service didn't respond in time. Your data is safe — try again in a moment."
-          onRetry={() => void refetch()}
-        />
-      </div>
-    );
-  }
 
   const processedCount = data?.stats.processedDocuments?.value ?? 0;
   const failedCount = data?.stats.failedDocuments?.value ?? 0;
@@ -80,7 +83,17 @@ export default function DashboardPage() {
         <SecurityIndicator label="Citations enabled" />
       </div>
 
-      {isPending || !data ? (
+      {isError ? (
+        <ErrorState
+          title="We couldn't load your dashboard"
+          description={dashboardErrorDescription(error)}
+          isRetrying={isFetching}
+          onRetry={() => {
+            void refetch();
+            if (collections.isError) void collections.refetch();
+          }}
+        />
+      ) : isPending || !data ? (
         <StatCardsSkeleton />
       ) : (
         <div className="space-y-4">

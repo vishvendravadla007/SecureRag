@@ -45,6 +45,7 @@ class AcceptInviteIn(APIModel):
 
     token: str = Field(min_length=20, max_length=4096)
     password: str = Field(min_length=8, max_length=128)
+    name: str | None = Field(default=None, min_length=1, max_length=120)
 
 
 class SessionUser(APIModel):

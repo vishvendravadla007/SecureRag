@@ -288,10 +288,18 @@ class AnalyticsService:
         activity = [
             ActivityEventOut(
                 id=str(entry.id),
-                actor=actor.name if actor else "System",
-                action=entry.action,
-                target=entry.resource_label or entry.resource_type or "",
-                timestamp=entry.created_at.isoformat(),
+                actor=(
+                    actor.name.strip()
+                    if actor and actor.name and actor.name.strip()
+                    else "System"
+                ),
+                action=str(entry.action or "UPDATE"),
+                target=str(entry.resource_label or entry.resource_type or ""),
+                timestamp=(
+                    entry.created_at.isoformat()
+                    if entry.created_at is not None
+                    else now.isoformat()
+                ),
                 type=ACTIVITY_TYPES.get(entry.action, "update"),  # type: ignore[arg-type]
             )
             for entry, actor in audit_rows

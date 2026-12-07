@@ -19,7 +19,8 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Annotated
 
-from fastapi import Depends, Header, Request
+from fastapi import Depends, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -83,14 +84,20 @@ VectorStoreDep = Annotated[VectorStore, Depends(get_app_vector_store)]
 StorageDep = Annotated[Storage, Depends(get_app_storage)]
 
 
+_bearer_scheme = HTTPBearer(
+    auto_error=False,
+    description="JWT access token returned by `/auth/login` or `/auth/signup`.",
+)
+
+
 # ---------------------------------------------------------------------- tokens
 def get_access_token(
     request: Request,
-    authorization: Annotated[str | None, Header()] = None,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)] = None,
 ) -> str | None:
     """Bearer header first (API clients), then the HttpOnly session cookie."""
-    if authorization and authorization.lower().startswith("bearer "):
-        return authorization[7:].strip()
+    if credentials and credentials.credentials:
+        return credentials.credentials.strip()
     return request.cookies.get(ACCESS_COOKIE)
 
 

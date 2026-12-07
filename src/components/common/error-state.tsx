@@ -6,6 +6,7 @@ interface ErrorStateProps {
   title?: string;
   description: string;
   onRetry?: () => void;
+  isRetrying?: boolean;
   variant?: "error" | "not-found" | "forbidden";
   action?: React.ReactNode;
   className?: string;
@@ -21,6 +22,7 @@ export function ErrorState({
   title,
   description,
   onRetry,
+  isRetrying = false,
   variant = "error",
   action,
   className,
@@ -52,9 +54,9 @@ export function ErrorState({
       <div className="mt-5 flex items-center gap-2">
         {action}
         {onRetry ? (
-          <Button variant="outline" onClick={onRetry}>
-            <RefreshCw className="mr-2 h-4 w-4" />
-            Try again
+          <Button variant="outline" onClick={onRetry} disabled={isRetrying}>
+            <RefreshCw className={cn("mr-2 h-4 w-4", isRetrying && "animate-spin")} />
+            {isRetrying ? "Retrying…" : "Try again"}
           </Button>
         ) : null}
       </div>

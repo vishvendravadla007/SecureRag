@@ -61,7 +61,7 @@ function ChartTooltip({ active, payload, label }: ChartTooltipProps) {
 
 export function QueryActivityChart() {
   const [range, setRange] = useState<TimeRange>("7d");
-  const { data, isPending, isError, refetch } = useActivitySeries(range);
+  const { data, isPending, isError, isFetching, refetch } = useActivitySeries(range);
 
   return (
     <Card className="col-span-full shadow-[0_1px_2px_rgba(0,0,0,0.03)] xl:col-span-2">
@@ -94,6 +94,7 @@ export function QueryActivityChart() {
           <ErrorState
             title="We couldn't load query activity"
             description="The analytics endpoint did not respond."
+            isRetrying={isFetching}
             onRetry={() => void refetch()}
             className="border-0 py-10"
           />

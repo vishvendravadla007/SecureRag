@@ -112,6 +112,29 @@ export async function resetPassword(token: string, newPassword: string): Promise
   return request("/auth/reset-password", { method: "POST", body: { token, new_password: newPassword } });
 }
 
+export async function acceptInvite(payload: {
+  token: string;
+  password: string;
+  name?: string;
+}): Promise<AuthSession> {
+  if (USE_MOCKS) {
+    await latency(500, 800);
+    const session = sessionFor(payload.name?.trim() || "Invited Member", "invited@acmetech.io");
+    setAccessToken(session.accessToken ?? null);
+    return session;
+  }
+  const session = await request<AuthSession>("/auth/accept-invite", {
+    method: "POST",
+    body: {
+      token: payload.token,
+      password: payload.password,
+      ...(payload.name?.trim() ? { name: payload.name.trim() } : {}),
+    },
+  });
+  setAccessToken(session.accessToken ?? null);
+  return session;
+}
+
 export async function logout(): Promise<void> {
   if (USE_MOCKS) {
     await latency(200, 400);

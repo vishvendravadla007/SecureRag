@@ -2,6 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { copyToClipboard } from "@/lib/clipboard";
 import {
   getAuditLogs,
   getActivitySeries,
@@ -401,7 +402,25 @@ export function useInviteUser(options?: MutationOptions<Awaited<ReturnType<typeo
     ...options,
     onSuccess: (data, vars) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.users });
+      if (data.inviteToken && typeof window !== "undefined") {
+        const inviteUrl = `${window.location.origin}/accept-invite?token=${encodeURIComponent(data.inviteToken)}`;
+        toast.success(`Invitation created for ${data.email}.`, {
+          description: "Share the accept-invite link with your teammate.",
+          action: {
+            label: "Copy invite link",
+            onClick: () => {
+              void copyToClipboard(inviteUrl);
+            },
+          },
+        });
+      } else {
+        toast.success(`Invitation sent to ${data.email}.`);
+      }
       options?.onSuccess?.(data, vars);
+    },
+    onError: (error) => {
+      toast.error(error.message || "Failed to send invitation.");
+      options?.onError?.(error);
     },
   });
 }

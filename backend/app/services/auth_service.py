@@ -251,6 +251,8 @@ async def accept_invite(
         # a setup token is single-use: it dies with the account it activates
         raise ConflictError("INVITE_ALREADY_ACCEPTED")
 
+    if payload.name and payload.name.strip():
+        user.name = payload.name.strip()
     user.password_hash = hash_password(payload.password)
     user.is_active = True
     user.status = "active"
@@ -438,39 +440,39 @@ async def change_password(
     await db.commit()
 
 
-async def deliver_password_reset_email(settings: Settings, email: str, token: str) -> None:
-    """Send the reset link if SMTP is configured; otherwise log a warning.
+def _resolved_frontend_url(settings: Settings) -> str:
+    explicit = getattr(settings, "frontend_url", "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    origins = getattr(settings, "cors_origins_list", [])
+    for origin in origins:
+        cleaned = (origin or "").strip().rstrip("/")
+        if cleaned and cleaned != "*":
+            return cleaned
+    return ""
 
-    No paid service is required — the operator supplies their own SMTP server.
-    """
+
+async def _send_smtp_email(
+    *,
+    settings: Settings,
+    to_email: str,
+    subject: str,
+    body: str,
+    log_label: str,
+) -> None:
+    """Send an email via configured SMTP without failing caller on missing/bad SMTP."""
     logger = logging.getLogger("securerag.auth")
     if not settings.smtp_host or not settings.smtp_from:
         logger.warning(
-            "Password reset requested for %s but SMTP is not configured; "
-            "reset token not delivered via email.",
-            email,
+            "%s requested for %s but SMTP is not configured; email not delivered.",
+            log_label,
+            to_email,
         )
         return
-    frontend_url = getattr(settings, "frontend_url", "")
-    reset_url = (
-        f"{frontend_url.rstrip('/')}/reset-password?token={token}"
-        if frontend_url
-        else None
-    )
-    body = (
-        "You requested a password reset for your SecureRAG account.\n\n"
-        + (
-            f"Open this link to set a new password: {reset_url}\n\n"
-            if reset_url
-            else f"Your reset token is: {token}\n\n"
-        )
-        + f"This link expires in {settings.password_reset_token_expire_minutes} "
-        "minutes. If you did not request this, you can ignore this email."
-    )
     msg = EmailMessage()
-    msg["Subject"] = "SecureRAG password reset"
+    msg["Subject"] = subject
     msg["From"] = settings.smtp_from
-    msg["To"] = email
+    msg["To"] = to_email
     msg.set_content(body)
     try:
         if settings.smtp_use_tls:
@@ -485,4 +487,72 @@ async def deliver_password_reset_email(settings: Settings, email: str, token: st
                     server.login(settings.smtp_username, settings.smtp_password)
                 server.send_message(msg)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to send password reset email to %s: %s", email, type(exc).__name__)
+        logger.warning("Failed to send %s email to %s: %s", log_label, to_email, type(exc).__name__)
+
+
+async def deliver_password_reset_email(settings: Settings, email: str, token: str) -> None:
+    """Send the reset link if SMTP is configured; otherwise log a warning.
+
+    No paid service is required — the operator supplies their own SMTP server.
+    """
+    frontend_url = _resolved_frontend_url(settings)
+    reset_url = f"{frontend_url}/reset-password?token={token}" if frontend_url else None
+    body = (
+        "You requested a password reset for your SecureRAG account.\n\n"
+        + (
+            f"Open this link to set a new password: {reset_url}\n\n"
+            if reset_url
+            else f"Your reset token is: {token}\n\n"
+        )
+        + f"This link expires in {settings.password_reset_token_expire_minutes} "
+        "minutes. If you did not request this, you can ignore this email."
+    )
+    await _send_smtp_email(
+        settings=settings,
+        to_email=email,
+        subject="SecureRAG password reset",
+        body=body,
+        log_label="Password reset",
+    )
+
+
+async def deliver_invite_email(
+    *,
+    settings: Settings,
+    email: str,
+    organization_name: str,
+    inviter_name: str,
+    token: str,
+    setup: bool,
+    custom_message: str | None = None,
+) -> None:
+    """Send workspace invitation email via SMTP when configured."""
+    frontend_url = _resolved_frontend_url(settings)
+    if setup:
+        accept_url = f"{frontend_url}/accept-invite?token={token}" if frontend_url else None
+        action_line = (
+            f"Accept your invitation and set a password here: {accept_url}\n\n"
+            if accept_url
+            else f"Use this invitation token to activate your account: {token}\n\n"
+        )
+    else:
+        login_url = f"{frontend_url}/login" if frontend_url else None
+        action_line = (
+            f"Sign in to your existing account here to access {organization_name}: {login_url}\n\n"
+            if login_url
+            else f"Sign in to your existing SecureRAG account to access {organization_name}.\n\n"
+        )
+    note = f"Message from {inviter_name}:\n{custom_message.strip()}\n\n" if custom_message else ""
+    body = (
+        f"{inviter_name} invited you to join {organization_name} on SecureRAG.\n\n"
+        + note
+        + action_line
+        + "If you weren't expecting this invitation, you can safely ignore this email."
+    )
+    await _send_smtp_email(
+        settings=settings,
+        to_email=email,
+        subject=f"You're invited to {organization_name} on SecureRAG",
+        body=body,
+        log_label="Workspace invitation",
+    )

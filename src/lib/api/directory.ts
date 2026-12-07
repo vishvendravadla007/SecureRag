@@ -90,10 +90,14 @@ export interface InviteUserPayload {
   message?: string;
 }
 
-export async function inviteUser(payload: InviteUserPayload): Promise<User> {
+export interface InviteUserResponse extends User {
+  inviteToken?: string | null;
+}
+
+export async function inviteUser(payload: InviteUserPayload): Promise<InviteUserResponse> {
   if (USE_MOCKS) {
     await latency(700, 1200);
-    const created: User = {
+    const created: InviteUserResponse = {
       id: `usr_${Math.random().toString(36).slice(2, 8)}`,
       name: payload.email.split("@")[0].replace(/[._]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
       email: payload.email,
@@ -106,7 +110,7 @@ export async function inviteUser(payload: InviteUserPayload): Promise<User> {
     mockUsers.unshift(created);
     return created;
   }
-  return request<User>("/users/invite", { method: "POST", body: payload });
+  return request<InviteUserResponse>("/users/invite", { method: "POST", body: payload });
 }
 
 export async function updateUserRole(id: string, role: Role): Promise<User> {

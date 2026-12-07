@@ -247,3 +247,40 @@ async def test_api_responses_include_security_headers(owner):
     assert res.headers.get("x-content-type-options") == "nosniff"
     assert res.headers.get("x-frame-options") == "DENY"
     assert res.headers.get("referrer-policy") == "strict-origin-when-cross-origin"
+
+
+async def test_dashboard_handles_fractional_storage_sizes(owner):
+    client, session = owner
+    col = await create_collection(client, session, name="Fractional")
+    uploaded = await client.post(
+        "/documents/upload",
+        data={"collection_id": col["id"], "classification": "internal"},
+        files={"file": ("two_mb.txt", b"policy line " * 160_000, "text/plain")},
+        headers=auth(session),
+    )
+    assert uploaded.status_code == 201
+    dash = await client.get("/analytics/dashboard", headers=auth(session))
+    assert dash.status_code == 200
+    storage = dash.json()["stats"]["storage"]
+    assert isinstance(storage["value"], float)
+    assert storage["value"] > 0.0
+
+
+async def test_response_validation_500_preserves_cors_headers(app):
+    from fastapi.testclient import TestClient
+
+    @app.get("/_test_invalid_response", response_model=int)
+    async def _invalid_response():
+        return "not-an-integer"  # type: ignore[return-value]
+
+    with TestClient(app, raise_server_exceptions=False) as tc:
+        res = tc.get("/_test_invalid_response", headers={"Origin": "http://localhost:3000"})
+    assert res.status_code == 500
+    assert res.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+async def test_openapi_exposes_http_bearer_security_scheme(app):
+    schemes = app.openapi().get("components", {}).get("securitySchemes", {})
+    assert "HTTPBearer" in schemes
+    assert schemes["HTTPBearer"]["type"] == "http"
+    assert schemes["HTTPBearer"]["scheme"] == "bearer"

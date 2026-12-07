@@ -17,6 +17,7 @@ from app.models import Membership, Tenant, User
 from app.repositories import UserRepository
 from app.schemas.user import InviteUserIn, InviteUserOut, UpdateUserIn, UserOut
 from app.services.audit_service import AuditService
+from app.services.auth_service import deliver_invite_email
 
 
 def serialize_user(user: User, membership: Membership) -> UserOut:
@@ -111,13 +112,19 @@ class UserService:
             metadata={"role": membership.role.value, "department": payload.department},
         )
         await self.db.commit()
+        token = create_invite_token(user.id, tenant.id, settings, setup=setup)
+        await deliver_invite_email(
+            settings=settings,
+            email=user.email,
+            organization_name=tenant.name,
+            inviter_name=actor.name,
+            token=token,
+            setup=setup,
+            custom_message=payload.message,
+        )
         # Stand-in for email delivery: non-production environments return the
         # acceptance token inline so the flow is usable before SMTP exists.
-        invite_token = (
-            None
-            if settings.is_production
-            else create_invite_token(user.id, tenant.id, settings, setup=setup)
-        )
+        invite_token = None if settings.is_production else token
         return InviteUserOut.model_validate(
             {**serialize_user(user, membership).model_dump(), "invite_token": invite_token}
         )

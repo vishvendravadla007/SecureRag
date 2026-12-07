@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -236,10 +236,34 @@ def install_exception_handlers(app: FastAPI) -> None:
             headers=getattr(exc, "headers", None),
         )
 
-    @app.exception_handler(Exception)
-    async def _unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    @app.exception_handler(ResponseValidationError)
+    async def _response_validation_handler(
+        request: Request, exc: ResponseValidationError
+    ) -> JSONResponse:
+        logger.error(
+            "Response validation error on %s %s: %s",
+            request.method,
+            request.url.path,
+            exc.errors(),
+        )
         return JSONResponse(
             status_code=500,
             content=error_payload("INTERNAL_ERROR", DEFAULT_MESSAGES["INTERNAL_ERROR"]),
+        )
+
+    @app.exception_handler(Exception)
+    async def _unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+        headers: dict[str, str] = {}
+        origin = (request.headers.get("origin") or "").strip()
+        settings = getattr(request.app.state, "settings", None)
+        allowed = getattr(settings, "cors_origins_list", []) if settings is not None else []
+        if origin and (origin in allowed or "*" in allowed):
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Access-Control-Allow-Credentials"] = "true"
+            headers["Vary"] = "Origin"
+        return JSONResponse(
+            status_code=500,
+            content=error_payload("INTERNAL_ERROR", DEFAULT_MESSAGES["INTERNAL_ERROR"]),
+            headers=headers or None,
         )

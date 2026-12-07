@@ -184,3 +184,70 @@ async def test_production_invite_never_returns_the_token():
     finally:
         await drop_all(application.state.engine)
         await application.state.engine.dispose()
+
+
+async def test_production_invite_sends_smtp_link_and_accept_updates_name() -> None:
+    import re
+    from unittest.mock import MagicMock, patch
+
+    settings = Settings(
+        app_env="production",
+        jwt_secret_key="prod-secret-key-for-tests-only-0123",
+        database_url="sqlite+aiosqlite:///:memory:",
+        cors_origins="https://securerag-app.vercel.app",
+        frontend_url="https://securerag-app.vercel.app",
+        smtp_host="smtp.example.com",
+        smtp_port=587,
+        smtp_from="noreply@example.com",
+        smtp_use_tls=True,
+    )
+    application = create_app(settings)
+    await create_all(application.state.engine)
+    sent_messages = []
+    smtp_mock = MagicMock()
+    smtp_mock.__enter__.return_value = smtp_mock
+    smtp_mock.send_message.side_effect = sent_messages.append
+    try:
+        with patch("app.services.auth_service.smtplib.SMTP", return_value=smtp_mock):
+            async with make_client(application) as client:
+                registered = await client.post(
+                    "/auth/register",
+                    json={
+                        "name": "Prod Owner",
+                        "email": "prodowner@example.com",
+                        "password": PASSWORD,
+                        "organization_name": "Prod Email Org",
+                    },
+                )
+                assert registered.status_code == 201, registered.text
+                session = registered.json()
+
+                invited = await client.post(
+                    "/users/invite",
+                    json={
+                        "email": "invited-smtp@example.com",
+                        "role": "member",
+                        "department": "Security",
+                    },
+                    headers=auth(session),
+                )
+                assert invited.status_code == 201, invited.text
+                assert invited.json().get("inviteToken") is None
+                assert len(sent_messages) == 1
+                email_body = sent_messages[0].get_content()
+                match = re.search(
+                    r"https://securerag-app\.vercel\.app/accept-invite\?token=([^\s]+)",
+                    email_body,
+                )
+                assert match is not None, email_body
+                token = match.group(1)
+
+                accepted = await client.post(
+                    "/auth/accept-invite",
+                    json={"token": token, "name": "Taylor Invite", "password": PASSWORD},
+                )
+                assert accepted.status_code == 200, accepted.text
+                assert accepted.json()["user"]["name"] == "Taylor Invite"
+    finally:
+        await drop_all(application.state.engine)
+        await application.state.engine.dispose()
