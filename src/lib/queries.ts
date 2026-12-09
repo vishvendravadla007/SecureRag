@@ -35,8 +35,11 @@ import {
   getDocumentActivity,
   getDocumentPages,
   getDocumentPermissions,
+  getDocumentRevocations,
   getDocuments,
+  grantDocumentAccess,
   reingestDocumentFile,
+  revokeDocumentAccess,
   updateDocument,
   updateDocumentPermissions,
   uploadDocument,
@@ -47,7 +50,17 @@ import {
   deleteConversation,
   getConversation,
   getConversations,
+  getMessageLineage,
+  revalidateMessage,
+  verifyMessageClaims,
 } from "@/lib/api/chat";
+import {
+  getCleveOverview,
+  getDeletionOverview,
+  getIsolationOverview,
+  retryDeletionJob,
+  runIsolationSelfCheck,
+} from "@/lib/api/security";
 import {
   getAISettings,
   getBillingSettings,
@@ -61,14 +74,29 @@ import {
   saveNotificationSettings,
   saveSecuritySettings,
 } from "@/lib/api/settings";
-import type { TimeRange } from "@/lib/types";
+import {
+  getKbDocumentSecurityDetail,
+  getKbSecurityOverview,
+  rescanKbDocument,
+  resolveKbConflict,
+  reviewKbDocument,
+} from "@/lib/api/kbpde";
+import type { AdminReviewAction, TimeRange } from "@/lib/types";
 
 export const queryKeys = {
   documents: (filters: DocumentFilters) => ["documents", filters] as const,
   document: (id: string) => ["document", id] as const,
   documentPages: (id: string) => ["document-pages", id] as const,
   documentPermissions: (id: string) => ["document-permissions", id] as const,
+  documentRevocations: (id: string) => ["document-revocations", id] as const,
   documentActivity: (id: string) => ["document-activity", id] as const,
+  messageLineage: (id: string) => ["message-lineage", id] as const,
+  kbSecurityOverview: ["kb-security", "overview"] as const,
+  kbDocumentSecurity: (id: string) => ["kb-security", "document", id] as const,
+  cleveOverview: ["security", "cleve", "overview"] as const,
+  deletionOverview: ["security", "ddve", "overview"] as const,
+  isolationOverview: (scope: "tenant" | "global") =>
+    ["security", "ctild", "overview", scope] as const,
   collections: ["collections"] as const,
   users: ["users"] as const,
   conversations: ["conversations"] as const,
@@ -317,10 +345,106 @@ export function useUpdateDocumentPermissions() {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.documentPermissions(variables.id),
       });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.documentRevocations(variables.id),
+      });
       void queryClient.invalidateQueries({ queryKey: queryKeys.document(variables.id) });
       toast.success("Document permissions updated.");
     },
     onError: (error) => toast.error(error.message || "Permission update failed."),
+  });
+}
+
+export function useDocumentRevocations(id: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.documentRevocations(id),
+    queryFn: () => getDocumentRevocations(id),
+    enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useRevokeDocumentAccess() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      userId,
+      reason,
+    }: {
+      id: string;
+      userId: string;
+      reason?: string;
+    }) => revokeDocumentAccess(id, { userId, reason }),
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.documentRevocations(variables.id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.documentPermissions(variables.id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.documentActivity(variables.id),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
+      toast.success("User access revoked and outbox sync queued.");
+    },
+    onError: (error) => toast.error(error.message || "Could not revoke access."),
+  });
+}
+
+export function useGrantDocumentAccess() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      userId,
+      permissionLevel,
+    }: {
+      id: string;
+      userId: string;
+      permissionLevel?: "READ" | "WRITE" | "ADMIN";
+    }) => grantDocumentAccess(id, { userId, permissionLevel }),
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.documentRevocations(variables.id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.documentPermissions(variables.id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.documentActivity(variables.id),
+      });
+      toast.success("User access granted.");
+    },
+    onError: (error) => toast.error(error.message || "Could not grant access."),
+  });
+}
+
+export function useMessageLineage(messageId: string, enabled = false) {
+  return useQuery({
+    queryKey: queryKeys.messageLineage(messageId),
+    queryFn: () => getMessageLineage(messageId),
+    enabled: Boolean(messageId) && enabled,
+  });
+}
+
+export function useRevalidateMessage() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (messageId: string) => revalidateMessage(messageId),
+    onSuccess: (data) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.messageLineage(data.messageId),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
+      if (data.conversationId) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.conversation(data.conversationId),
+        });
+      }
+      toast.success("Answer evidence revalidated against current permissions.");
+    },
+    onError: (error) => toast.error(error.message || "Revalidation failed."),
   });
 }
 
@@ -576,5 +700,154 @@ export function useSaveBillingSettings() {
       toast.success("Billing settings saved.");
     },
     onError: (error) => toast.error(error.message || "Failed to save settings."),
+  });
+}
+
+export function useKbSecurityOverview(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.kbSecurityOverview,
+    queryFn: getKbSecurityOverview,
+    enabled,
+  });
+}
+
+export function useKbDocumentSecurityDetail(documentId: string, enabled = false) {
+  return useQuery({
+    queryKey: queryKeys.kbDocumentSecurity(documentId),
+    queryFn: () => getKbDocumentSecurityDetail(documentId),
+    enabled: Boolean(documentId) && enabled,
+  });
+}
+
+export function useReviewKbDocument() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      documentId,
+      action,
+      note,
+    }: {
+      documentId: string;
+      action: AdminReviewAction;
+      note?: string;
+    }) => reviewKbDocument(documentId, { action, note }),
+    onSuccess: (_data, vars) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.kbSecurityOverview });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.kbDocumentSecurity(vars.documentId),
+      });
+      void queryClient.invalidateQueries({ queryKey: ["documents"] });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.document(vars.documentId) });
+      toast.success("Security decision recorded.");
+    },
+    onError: (error) => toast.error(error.message || "Security review failed."),
+  });
+}
+
+export function useRescanKbDocument() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (documentId: string) => rescanKbDocument(documentId),
+    onSuccess: (_data, documentId) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.kbSecurityOverview });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.kbDocumentSecurity(documentId),
+      });
+      void queryClient.invalidateQueries({ queryKey: ["documents"] });
+      toast.success("Document security rescan completed.");
+    },
+    onError: (error) => toast.error(error.message || "Rescan failed."),
+  });
+}
+
+export function useResolveKbConflict() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      conflictId,
+      reviewStatus,
+      resolutionNote,
+    }: {
+      conflictId: string;
+      reviewStatus: "RESOLVED" | "DISMISSED_HISTORICAL" | "SUPERSEDED";
+      resolutionNote?: string;
+    }) => resolveKbConflict(conflictId, { reviewStatus, resolutionNote }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.kbSecurityOverview });
+      toast.success("Conflict status updated.");
+    },
+    onError: (error) => toast.error(error.message || "Failed to resolve conflict."),
+  });
+}
+
+export function useVerifyMessageClaims() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (messageId: string) => verifyMessageClaims(messageId),
+    onSuccess: (data) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.messageLineage(data.messageId) });
+      if (data.conversationId) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.conversation(data.conversationId),
+        });
+      }
+      toast.success(
+        `Verified ${data.claims.length} claim(s): ${data.supportedCount} supported, ${data.flaggedCount} flagged.`,
+      );
+    },
+    onError: (error) => toast.error(error.message || "Claim verification failed."),
+  });
+}
+
+export function useCleveOverview(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.cleveOverview,
+    queryFn: getCleveOverview,
+    enabled,
+  });
+}
+
+export function useDeletionOverview(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.deletionOverview,
+    queryFn: getDeletionOverview,
+    enabled,
+  });
+}
+
+export function useRetryDeletionJob() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (jobId: string) => retryDeletionJob(jobId),
+    onSuccess: (job) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.deletionOverview });
+      toast.success(`Deletion job ${job.status.toLowerCase().replaceAll("_", " ")}.`);
+    },
+    onError: (error) => toast.error(error.message || "Deletion verification retry failed."),
+  });
+}
+
+export function useIsolationOverview(
+  scope: "tenant" | "global" = "tenant",
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: queryKeys.isolationOverview(scope),
+    queryFn: () => getIsolationOverview(scope),
+    enabled,
+  });
+}
+
+export function useRunIsolationSelfCheck() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => runIsolationSelfCheck(),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["security", "ctild"] });
+      toast.success(
+        `Isolation self-check ${res.status}: ${res.checksPassed}/${res.checksRun} boundaries verified.`,
+      );
+    },
+    onError: (error) => toast.error(error.message || "Isolation self-check failed."),
   });
 }

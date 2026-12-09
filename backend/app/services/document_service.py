@@ -51,6 +51,7 @@ from app.services.ingestion.processor import (
 from app.services.ingestion.vector_store import UnconfiguredVectorStore
 from app.services.rag import get_lexical_index
 from app.services.rag.base import LexicalIndex, VectorStore
+from app.services.rele_cache import ReleCacheService
 from app.services.storage import Storage, StorageError, build_storage
 
 logger = logging.getLogger("securerag.ingestion")
@@ -88,6 +89,7 @@ class DocumentService:
         vector_store: VectorStore | None = None,
         lexical_index: LexicalIndex | None = None,
         storage: Storage | None = None,
+        cache: ReleCacheService | None = None,
     ) -> None:
         self.db = db
         self.repository = DocumentRepository(db)
@@ -100,6 +102,7 @@ class DocumentService:
         self.lexical_index = lexical_index or get_lexical_index(self.settings, db)
         # local by default; S3 is optional and reported on use when incomplete
         self.storage = storage or build_storage(self.settings)
+        self.cache = cache
 
     # ---------------------------------------------------------------- helpers
     async def _permissions(self, document_id: uuid.UUID) -> list[DocumentPermission]:
@@ -115,11 +118,24 @@ class DocumentService:
         document: Document,
         grants: list[DocumentPermission],
     ) -> bool:
+        # Immediately block viewing/downloading documents marked for deletion.
+        if getattr(document, "security_status", None) == "DELETING":
+            return False
+        # Fail-closed explicit user revocation check takes precedence over all
+        # role, org-wide, creator, and admin grants.
+        for grant in grants:
+            if (
+                grant.user_id == user_id
+                and getattr(grant, "status", "ACTIVE") == "REVOKED"
+            ):
+                return False
         if role_at_least(role, Role.ADMIN):
             return True
         if document.created_by == user_id:
             return True
         for grant in grants:
+            if getattr(grant, "status", "ACTIVE") != "ACTIVE":
+                continue
             if grant.user_id == user_id:
                 return True
             if grant.role is not None and grant.role == role.value:
@@ -158,6 +174,11 @@ class DocumentService:
             page_count=document.page_count,
             chunk_count=document.chunk_count,
             tags=document.tags or [],
+            version_number=getattr(document, "version_number", 1),
+            trust_score=getattr(document, "trust_score", 100),
+            risk_score=getattr(document, "risk_score", 0),
+            security_status=getattr(document, "security_status", "VERIFIED"),
+            content_sha256=getattr(document, "content_sha256", None),
         )
 
     # ----------------------------------------------------------------- queries
@@ -179,6 +200,7 @@ class DocumentService:
         rows, total = await self.repository.list(
             tenant.id,
             visibility=visibility,
+            exclude_revoked_for=user.id,
             offset=(page - 1) * (page_size or 50),
             limit=page_size,
             **filters,
@@ -219,12 +241,15 @@ class DocumentService:
         if not self._can_view(role, user.id, document, grants):
             raise NotFoundError("DOCUMENT_NOT_FOUND")
 
+        active_grants = [
+            grant for grant in grants if getattr(grant, "status", "ACTIVE") == "ACTIVE"
+        ]
         role_targets = [
             Role.from_value(grant.role).value.lower()
-            for grant in grants
+            for grant in active_grants
             if grant.role
         ]
-        user_targets = [str(grant.user_id) for grant in grants if grant.user_id]
+        user_targets = [str(grant.user_id) for grant in active_grants if grant.user_id]
         if role_targets:
             return DocumentPermissionsOut(
                 id=str(document.id), scope="roles", targets=role_targets
@@ -233,7 +258,7 @@ class DocumentService:
             return DocumentPermissionsOut(
                 id=str(document.id), scope="users", targets=user_targets
             )
-        if any(grant.user_id is None and grant.role is None for grant in grants):
+        if any(grant.user_id is None and grant.role is None for grant in active_grants):
             # "everyone" and "members" share the same tenant-wide grant model
             return DocumentPermissionsOut(id=str(document.id), scope="members", targets=[])
         return DocumentPermissionsOut(id=str(document.id), scope="users", targets=[])
@@ -311,7 +336,13 @@ class DocumentService:
 
         if payload.classification in ORG_WIDE_CLASSIFICATIONS:
             # global grant: everyone in the tenant may read this document
-            self.db.add(DocumentPermission(document_id=document.id))
+            self.db.add(
+                DocumentPermission(
+                    tenant_id=tenant.id,
+                    document_id=document.id,
+                    granted_by=user.id,
+                )
+            )
 
         await self.audit.log(
             user=user,
@@ -375,7 +406,13 @@ class DocumentService:
 
         if classification in ORG_WIDE_CLASSIFICATIONS:
             # global grant: everyone in the tenant may read this document
-            self.db.add(DocumentPermission(document_id=document.id))
+            self.db.add(
+                DocumentPermission(
+                    tenant_id=tenant.id,
+                    document_id=document.id,
+                    granted_by=user.id,
+                )
+            )
 
         document.storage_path = await self._store_file(
             tenant.id, document, file_name, content, content_type=content_type
@@ -406,6 +443,7 @@ class DocumentService:
             pipeline=pipeline,
             file_name=document.file_name,
             content=content,
+            content_type=content_type,
             ip_address=ip_address,
             user_agent=user_agent,
         )
@@ -471,6 +509,7 @@ class DocumentService:
             pipeline=pipeline,
             file_name=document.file_name,
             content=content,
+            content_type=content_type,
             ip_address=ip_address,
             user_agent=user_agent,
         )
@@ -510,10 +549,36 @@ class DocumentService:
         pipeline: IngestionPipeline,
         file_name: str,
         content: bytes,
+        content_type: str | None = None,
         ip_address: str | None,
         user_agent: str | None,
     ) -> None:
         """processing → ready (success) or processing → failed (any error)."""
+        from app.services.kbpde_service import KbpdeService
+
+        kbpde = KbpdeService(
+            self.db,
+            settings=self.settings,
+            vector_store=self.vector_store,
+            lexical_index=self.lexical_index,
+            storage=self.storage,
+        )
+
+        async def _pre_index_hook(chunks, vectors, payloads) -> bool:
+            return await kbpde.analyze_during_ingestion(
+                document=document,
+                tenant=tenant,
+                user=user,
+                file_name=file_name,
+                content=content,
+                content_type=content_type,
+                chunks=chunks,
+                vectors=vectors,
+                payloads=payloads,
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+
         try:
             result = await pipeline.ingest(
                 tenant_id=str(tenant.id),
@@ -527,6 +592,7 @@ class DocumentService:
                     "created_by": str(document.created_by) if document.created_by else None,
                     "access": await self._access_scope(document),
                 },
+                pre_index_hook=_pre_index_hook,
             )
         except Exception as exc:  # noqa: BLE001 - failure must never leave a fake "ready"
             # FIRST operation: discard everything staged since commit #1 — the
@@ -711,42 +777,25 @@ class DocumentService:
         ip_address: str | None,
         user_agent: str | None,
     ) -> None:
-        row = await self.repository.get(tenant.id, document_id)
-        if row is None:
-            raise NotFoundError("DOCUMENT_NOT_FOUND")
-        document, _, _ = row
+        from app.services.ddve_service import DeletionCoordinator
 
-        if not self._can_view(role, user.id, document, await self._permissions(document.id)):
-            raise NotFoundError("DOCUMENT_NOT_FOUND")
-        if not self._can_edit(role, user.id, document):
-            raise AppError("FORBIDDEN", "You cannot delete this document.", status_code=403)
-
-        # remove vectors FIRST — if the vector backend fails the request aborts
-        # and nothing is half-deleted (and no orphaned vectors are searchable)
-        await self.vector_store.delete_document(
-            tenant_id=str(tenant.id), document_id=str(document.id)
+        coord = DeletionCoordinator(
+            self.db,
+            settings=self.settings,
+            vector_store=self.vector_store,
+            lexical_index=self.lexical_index,
+            storage=self.storage,
+            cache=self.cache,
         )
-        # then lexical rows: external stores before the DB row, mirroring the
-        # vector order (the FK cascade on document_chunks is the backstop; the
-        # SQLite FTS5 mirror has no FK and is cleared here)
-        await self.lexical_index.delete_document(
-            tenant_id=str(tenant.id), document_id=str(document.id)
-        )
-
-        await self.audit.log(
-            user=user,
+        job = await coord.request_deletion(
             tenant=tenant,
-            action="DOCUMENT_DELETE",
-            resource_type="document",
-            resource_id=document.id,
-            resource_label=document.name,
+            user=user,
+            role=role,
+            document_id=document_id,
             ip_address=ip_address,
             user_agent=user_agent,
-            metadata={"classification": document.classification},
         )
-        await self.repository.delete(document)
-        await self.db.commit()
-        await self._remove_stored_file(document)
+        await coord.execute_and_verify_job(job.id)
 
     async def update_permissions(
         self,
@@ -791,22 +840,54 @@ class DocumentService:
                         status_code=422,
                     )
 
-        # replace existing grants
+        # Replace existing active grants; keep revoked tombstones unless the user
+        # is explicitly re-granted via scope="users".
         existing = await self._permissions(document.id)
+        revoked_by_user: dict[uuid.UUID, DocumentPermission] = {}
         for grant in existing:
-            await self.db.delete(grant)
+            if grant.user_id is not None and getattr(grant, "status", "ACTIVE") == "REVOKED":
+                revoked_by_user[grant.user_id] = grant
+            else:
+                await self.db.delete(grant)
         await self.db.flush()
 
         if payload.scope in {"everyone", "members"}:
-            self.db.add(DocumentPermission(document_id=document.id))
+            self.db.add(
+                DocumentPermission(
+                    tenant_id=tenant.id,
+                    document_id=document.id,
+                    granted_by=user.id,
+                )
+            )
         elif payload.scope == "roles":
             for normalized in normalized_roles:
-                self.db.add(DocumentPermission(document_id=document.id, role=normalized))
+                self.db.add(
+                    DocumentPermission(
+                        tenant_id=tenant.id,
+                        document_id=document.id,
+                        role=normalized,
+                        granted_by=user.id,
+                    )
+                )
         else:  # users
             for target in parsed_users:
-                self.db.add(
-                    DocumentPermission(document_id=document.id, user_id=target)
-                )
+                revoked_row = revoked_by_user.get(target)
+                if revoked_row is not None:
+                    revoked_row.tenant_id = tenant.id
+                    revoked_row.status = "ACTIVE"
+                    revoked_row.revoked_at = None
+                    revoked_row.revoked_by = None
+                    revoked_row.revocation_reason = None
+                    revoked_row.granted_by = user.id
+                else:
+                    self.db.add(
+                        DocumentPermission(
+                            tenant_id=tenant.id,
+                            document_id=document.id,
+                            user_id=target,
+                            granted_by=user.id,
+                        )
+                    )
 
         await self.audit.log(
             user=user,

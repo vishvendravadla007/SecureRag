@@ -119,6 +119,29 @@ class Settings(BaseSettings):
     # retrieval mode (server-side only — never accepted from clients)
     retrieval_mode: str = "vector"
 
+    # KBPDE — Knowledge Base Poisoning Detection and Defense Engine
+    kbpde_enabled: bool = True
+    kbpde_medium_risk_threshold: int = Field(default=20, ge=1, le=99)
+    kbpde_high_risk_threshold: int = Field(default=50, ge=1, le=99)
+    kbpde_critical_risk_threshold: int = Field(default=80, ge=1, le=100)
+    kbpde_near_duplicate_similarity: float = Field(default=0.85, ge=0.5, le=0.999)
+    kbpde_burst_upload_threshold: int = Field(default=6, ge=2, le=100)
+
+    # CLEVE — Claim-Level Evidence Verification Engine
+    cleve_enabled: bool = True
+    cleve_max_regenerations: int = Field(default=1, ge=0, le=3)
+    cleve_support_threshold: float = Field(default=0.65, ge=0.1, le=0.95)
+
+    # DDVE — Distributed Data Deletion Verification Engine
+    ddve_enabled: bool = True
+    ddve_max_retries: int = Field(default=5, ge=1, le=20)
+
+    # CTILD — Cross-Tenant Information Leakage Detection and Prevention
+    ctild_enabled: bool = True
+    ctild_alert_threshold: int = Field(default=3, ge=2, le=50)
+    ctild_alert_window_minutes: int = Field(default=15, ge=1, le=1440)
+    platform_admin_emails: str = ""
+
     # rate limiting
     rate_limit_login_attempts: int = Field(default=5, ge=1)
     rate_limit_login_window_seconds: int = Field(default=60, ge=1)
@@ -282,6 +305,15 @@ class Settings(BaseSettings):
     def cors_origins_list(self) -> list[str]:
         """Parse the comma-separated CORS_ORIGINS value."""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def platform_admin_email_set(self) -> set[str]:
+        """Return normalized platform-admin emails allowed cross-tenant telemetry access."""
+        return {
+            item.strip().lower()
+            for item in self.platform_admin_emails.split(",")
+            if item.strip()
+        }
 
     @property
     def is_production(self) -> bool:

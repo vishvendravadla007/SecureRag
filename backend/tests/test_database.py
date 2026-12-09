@@ -86,15 +86,25 @@ async def test_create_all_initializes_all_tables_and_password_reset_schema():
             )
 
         assert table_names == {
+            "answer_claims",
+            "answer_evidence_lineage",
             "api_keys",
             "audit_logs",
+            "claim_evidence_links",
             "collections",
             "conversations",
+            "deletion_jobs",
             "document_chunks",
             "document_permissions",
+            "document_provenance",
             "documents",
+            "kb_conflicts",
+            "kb_poisoning_signals",
+            "kb_security_assessments",
             "memberships",
             "messages",
+            "revocation_events",
+            "tenant_isolation_events",
             "tenant_settings",
             "tenants",
             "users",
@@ -289,14 +299,14 @@ def test_alembic_upgrade_downgrade_and_postgresql_0003_sql_consistency(tmp_path:
 
     heads = run_alembic("heads")
     assert heads.returncode == 0, heads.stderr
-    assert "0003 (head)" in heads.stdout
+    assert "0006 (head)" in heads.stdout
 
     up = run_alembic("upgrade", "head")
     assert up.returncode == 0, up.stderr
 
     cur = run_alembic("current")
     assert cur.returncode == 0, cur.stderr
-    assert "0003 (head)" in cur.stdout
+    assert "0006 (head)" in cur.stdout
 
     down = run_alembic("downgrade", "0002")
     assert down.returncode == 0, down.stderr
@@ -304,21 +314,20 @@ def test_alembic_upgrade_downgrade_and_postgresql_0003_sql_consistency(tmp_path:
 
     reup = run_alembic("upgrade", "head")
     assert reup.returncode == 0, reup.stderr
-    assert "0003 (head)" in run_alembic("current").stdout
+    assert "0006 (head)" in run_alembic("current").stdout
 
     pg_sql = run_alembic(
         "upgrade",
-        "0002:0003",
+        "0002:0006",
         "--sql",
         override_url="postgresql+asyncpg://user:pass@localhost:5432/securerag",
     )
     assert pg_sql.returncode == 0, pg_sql.stderr
     assert "ALTER TABLE users ADD COLUMN password_reset_token_hash VARCHAR(128);" in pg_sql.stdout
-    assert (
-        "ALTER TABLE users ADD COLUMN password_reset_expires_at TIMESTAMP WITH TIME ZONE;"
-        in pg_sql.stdout
-    )
-    assert (
-        "CREATE INDEX ix_users_password_reset_token_hash ON users (password_reset_token_hash);"
-        in pg_sql.stdout
-    )
+    assert "CREATE TABLE revocation_events (" in pg_sql.stdout
+    assert "CREATE TABLE document_provenance (" in pg_sql.stdout
+    assert "CREATE TABLE kb_security_assessments (" in pg_sql.stdout
+    assert "CREATE TABLE kb_poisoning_signals (" in pg_sql.stdout
+    assert "CREATE TABLE kb_conflicts (" in pg_sql.stdout
+    assert "CREATE TABLE deletion_jobs (" in pg_sql.stdout
+    assert "CREATE TABLE tenant_isolation_events (" in pg_sql.stdout

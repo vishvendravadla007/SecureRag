@@ -28,6 +28,11 @@ class DocumentOut(APIModel):
     page_count: int = 0
     chunk_count: int = 0
     tags: list[str] = []
+    version_number: int = 1
+    trust_score: int = 100
+    risk_score: int = 0
+    security_status: str = "VERIFIED"
+    content_sha256: str | None = None
 
 
 class DocumentCreateIn(APIModel):

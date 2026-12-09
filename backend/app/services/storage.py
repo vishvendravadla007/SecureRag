@@ -236,6 +236,18 @@ class LocalStorage:
         except OSError:
             raise StorageError("The stored document could not be checked.") from None
 
+    async def verify_deleted(self, storage_path: str) -> dict[str, Any]:
+        still_exists = await self.exists(storage_path)
+        return {
+            "verified": not still_exists,
+            "exists": still_exists,
+            "backend": "local",
+            "note": (
+                "Verified local file path is absent from disk. Underlying block-level "
+                "physical erasure is managed by the host OS/filesystem."
+            ),
+        }
+
 
 class S3Storage:
     """Optional S3-compatible adapter with an injectable client for tests.
@@ -451,6 +463,37 @@ class S3Storage:
             raise _map_storage_error("head_object", exc) from None
         return True
 
+    async def verify_deleted(self, storage_path: str) -> dict[str, Any]:
+        still_exists = await self.exists(storage_path)
+        active_versions = None
+        if not still_exists:
+            client = await asyncio.to_thread(self._client_instance)
+            if hasattr(client, "list_object_versions"):
+                try:
+                    resp = await asyncio.to_thread(
+                        client.list_object_versions, Bucket=self.bucket, Prefix=storage_path
+                    )
+                    versions = [
+                        v
+                        for v in (resp.get("Versions") or [])
+                        if isinstance(v, dict) and v.get("Key") == storage_path
+                    ]
+                    active_versions = len(versions)
+                except Exception:  # noqa: BLE001 - optional bucket version API
+                    active_versions = None
+        return {
+            "verified": not still_exists,
+            "exists": still_exists,
+            "active_versions": active_versions,
+            "backend": "s3",
+            "note": (
+                "Verified current object key is absent via head_object. Note: object "
+                "version history, soft-delete retention windows, and physical storage "
+                "media sanitization (e.g., Backblaze B2) are governed by bucket lifecycle "
+                "settings and cannot be cryptographically verified via S3 APIs."
+            ),
+        }
+
 
 def _extract_s3_error(exc: Exception) -> tuple[str, int | None]:
     response = getattr(exc, "response", None)
@@ -523,6 +566,14 @@ class UnconfiguredStorage:
 
     async def exists(self, storage_path: str) -> bool:
         self._raise()
+
+    async def verify_deleted(self, storage_path: str) -> dict[str, Any]:
+        return {
+            "verified": True,
+            "exists": False,
+            "backend": "unconfigured",
+            "note": "No object storage backend configured; no remote file persisted.",
+        }
 
 
 def get_storage(settings: Settings) -> Storage:

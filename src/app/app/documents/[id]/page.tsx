@@ -39,6 +39,20 @@ const activityLabels: Record<string, string> = {
   DOCUMENT_UPDATE: "Details updated",
   DOCUMENT_DELETE: "Deleted",
   PERMISSION_CHANGED: "Access policy updated",
+  DOCUMENT_ACCESS_REVOKED: "User access revoked",
+  DOCUMENT_ACCESS_GRANTED: "User access granted",
+  REVOCATION_EVENT_PROCESSED: "Revocation synchronized",
+  REVOCATION_SYNC_FAILED: "Revocation sync failed",
+  EVIDENCE_REVALIDATED: "Evidence revalidated",
+  KBPDE_INTEGRITY_CHECKED: "Integrity check completed",
+  KBPDE_DUPLICATE_DETECTED: "Duplicate file detected",
+  KBPDE_CONFLICT_DETECTED: "Conflicting claim detected",
+  KBPDE_ANOMALY_DETECTED: "Content anomaly detected",
+  KBPDE_QUARANTINED: "Quarantined by KBPDE",
+  KBPDE_ADMIN_DECISION: "Security review recorded",
+  KBPDE_RESCAN: "Security rescan completed",
+  KBPDE_ANALYSIS_FAILED: "Security analysis failed",
+  KBPDE_RETRIEVAL_EXCLUDED: "Quarantined source excluded",
   INGESTION_FAILED: "Indexing failed",
 };
 
@@ -130,6 +144,16 @@ export default function DocumentDetailPage() {
                   <InfoRow label="Classification" value={data.classification} capitalize />
                   <InfoRow label="Pages detected" value={String(data.pageCount)} />
                   <InfoRow label="Chunks indexed" value={String(data.chunkCount)} />
+                  <InfoRow
+                    label="Integrity & Trust"
+                    value={`${data.securityStatus ?? "VERIFIED"} (Trust ${data.trustScore ?? 100}/100 · Risk ${data.riskScore ?? 0}/100 · v${data.versionNumber ?? 1})`}
+                  />
+                  <InfoRow
+                    label="SHA-256 Digest"
+                    value={
+                      data.contentSha256 ? `${data.contentSha256.slice(0, 20)}…` : "Not hashed yet"
+                    }
+                  />
                 </div>
 
                 {canEdit ? (

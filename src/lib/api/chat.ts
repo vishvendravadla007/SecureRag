@@ -4,7 +4,13 @@ import {
   conversations as mockConversations,
 } from "@/lib/mock/conversations";
 import { latency } from "@/lib/mock/utils";
-import type { ChatMessage, Conversation } from "@/lib/types";
+import type {
+  ChatMessage,
+  CleveMessageVerifyResponse,
+  Conversation,
+  MessageLineageResponse,
+  MessageRevalidationResponse,
+} from "@/lib/types";
 
 export async function getConversations(): Promise<Conversation[]> {
   if (USE_MOCKS) {
@@ -185,4 +191,67 @@ export async function submitFeedback(messageId: string, feedback: "up" | "down")
     return;
   }
   await request(`/chat/messages/${messageId}/feedback`, { method: "POST", body: { feedback } });
+}
+
+export async function getMessageLineage(
+  messageId: string,
+): Promise<MessageLineageResponse> {
+  if (USE_MOCKS) {
+    await latency(150, 300);
+    return {
+      messageId,
+      conversationId: "",
+      revalidationRequired: false,
+      revokedDocumentIds: [],
+      lineage: [],
+      claims: [],
+    };
+  }
+  return request<MessageLineageResponse>(`/chat/messages/${messageId}/lineage`);
+}
+
+export async function revalidateMessage(
+  messageId: string,
+): Promise<MessageRevalidationResponse> {
+  if (USE_MOCKS) {
+    await latency(300, 600);
+    return {
+      messageId,
+      conversationId: "",
+      content: "",
+      citations: [],
+      revalidationRequired: false,
+      affectedClaimsCount: 0,
+      revalidatedClaimsCount: 0,
+      unsupportedClaimsCount: 0,
+      claims: [],
+      lineage: [],
+    };
+  }
+  return request<MessageRevalidationResponse>(`/chat/messages/${messageId}/revalidate`, {
+    method: "POST",
+  });
+}
+
+export async function verifyMessageClaims(
+  messageId: string,
+): Promise<CleveMessageVerifyResponse> {
+  if (USE_MOCKS) {
+    return {
+      messageId,
+      conversationId: "",
+      content: "",
+      citations: [],
+      overallStatus: "SUPPORTED",
+      regenerationAttempts: 0,
+      revalidationRequired: false,
+      hasConflictingEvidence: false,
+      supportedCount: 0,
+      flaggedCount: 0,
+      claims: [],
+    };
+  }
+  return request<CleveMessageVerifyResponse>(`/chat/messages/${messageId}/verify-claims`, {
+    method: "POST",
+  });
 }

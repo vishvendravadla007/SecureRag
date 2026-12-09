@@ -88,6 +88,15 @@ class VectorStore(Protocol):
         """Update the collection_id payload for all vectors belonging to one document."""
         ...
 
+    async def sync_document_access(
+        self, *, tenant_id: str, document_id: str, revoked_user_ids: list[str]
+    ) -> None:
+        """Non-destructively update Qdrant ACL revocation metadata for one document.
+
+        Must NEVER delete shared vectors when individual users are revoked.
+        """
+        ...
+
     async def search(
         self,
         *,
@@ -97,6 +106,7 @@ class VectorStore(Protocol):
         document_ids: list[str] | None = None,
         top_k: int = 8,
         extra_filter: dict[str, Any] | None = None,
+        exclude_user_id: str | None = None,
     ) -> list[RetrievedChunk]:
         """Tenant-scoped similarity search.
 

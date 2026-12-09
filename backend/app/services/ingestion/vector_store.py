@@ -138,6 +138,7 @@ def build_tenant_filter(
     collection_id: str | None = None,
     document_ids: list[str] | None = None,
     extra_filter: dict[str, Any] | None = None,
+    exclude_user_id: str | None = None,
 ) -> models.Filter:
     """Build the query filter. ``tenant_id`` ALWAYS wins.
 
@@ -169,7 +170,15 @@ def build_tenant_filter(
             )
         else:
             must.append(models.FieldCondition(key=key, match=models.MatchValue(value=str(value))))
-    return models.Filter(must=must)
+    must_not: list[models.Condition] = []
+    if exclude_user_id:
+        must_not.append(
+            models.FieldCondition(
+                key="revoked_user_ids",
+                match=models.MatchValue(value=str(exclude_user_id)),
+            )
+        )
+    return models.Filter(must=must, must_not=must_not or None)
 
 
 class QdrantVectorStore:
@@ -235,6 +244,33 @@ class QdrantVectorStore:
             )
         )
 
+    async def count_document_vectors(self, *, tenant_id: str, document_id: str) -> int:
+        """Return the exact number of Qdrant points stored for a tenant/document."""
+        if not await asyncio.to_thread(self._collection_exists):
+            return 0
+        doc_filter = build_tenant_filter(tenant_id, document_ids=[document_id])
+        if hasattr(self._client, "count"):
+            resp = await asyncio.to_thread(
+                lambda: self._client.count(
+                    collection_name=self._collection,
+                    count_filter=doc_filter,
+                    exact=True,
+                )
+            )
+            return int(getattr(resp, "count", 0) or 0)
+        if hasattr(self._client, "scroll"):
+            points, _ = await asyncio.to_thread(
+                lambda: self._client.scroll(
+                    collection_name=self._collection,
+                    scroll_filter=doc_filter,
+                    limit=100,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+            )
+            return len(points or [])
+        return 0
+
     async def set_document_collection(
         self, *, tenant_id: str, document_id: str, collection_id: str | None
     ) -> None:
@@ -251,6 +287,44 @@ class QdrantVectorStore:
             )
         )
 
+    async def sync_document_access(
+        self, *, tenant_id: str, document_id: str, revoked_user_ids: list[str]
+    ) -> None:
+        """Update ``revoked_user_ids`` ACL metadata without deleting shared vectors."""
+        if not await asyncio.to_thread(self._collection_exists):
+            return
+        await asyncio.to_thread(self._ensure_revocation_index)
+        doc_filter = build_tenant_filter(tenant_id, document_ids=[document_id])
+        payload_ids = sorted({str(uid) for uid in revoked_user_ids if uid})
+        await asyncio.to_thread(
+            lambda: self._call_with_retry(
+                lambda: self._client.set_payload(
+                    collection_name=self._collection,
+                    payload={"revoked_user_ids": payload_ids},
+                    points=models.FilterSelector(filter=doc_filter),
+                    wait=True,
+                )
+            )
+        )
+
+    def _ensure_revocation_index(self) -> None:
+        try:
+            info = self._client.get_collection(self._collection)
+            if "revoked_user_ids" in (info.payload_schema or {}):
+                return
+            self._client.create_payload_index(
+                collection_name=self._collection,
+                field_name="revoked_user_ids",
+                field_schema=models.PayloadSchemaType.KEYWORD,
+                wait=True,
+            )
+        except Exception:
+            logger.warning(
+                "Could not create Qdrant payload index revoked_user_ids on %s",
+                self._collection,
+                exc_info=True,
+            )
+
     # -------------------------------------------------------------- searching
     async def search(
         self,
@@ -261,6 +335,7 @@ class QdrantVectorStore:
         document_ids: list[str] | None = None,
         top_k: int = 8,
         extra_filter: dict[str, Any] | None = None,
+        exclude_user_id: str | None = None,
     ) -> list[RetrievedChunk]:
         if not await asyncio.to_thread(self._collection_exists):
             return []  # nothing indexed yet
@@ -269,6 +344,7 @@ class QdrantVectorStore:
             collection_id=collection_id,
             document_ids=document_ids,
             extra_filter=extra_filter,
+            exclude_user_id=exclude_user_id,
         )
         response = await asyncio.to_thread(
             lambda: self._call_with_retry(
@@ -284,6 +360,17 @@ class QdrantVectorStore:
         results: list[RetrievedChunk] = []
         for point in response.points:
             payload = point.payload or {}
+            payload_tenant = payload.get("tenant_id")
+            if payload_tenant is not None and str(payload_tenant) != str(tenant_id):
+                # CTILD defense-in-depth: never return a point whose payload tenant
+                # differs from the caller's server-derived tenant_id.
+                logger.error(
+                    "CTILD vector tenant mismatch dropped: expected=%s actual=%s doc=%s",
+                    tenant_id,
+                    payload_tenant,
+                    payload.get("document_id"),
+                )
+                continue
             text = str(payload.get("text", ""))
             results.append(
                 RetrievedChunk(
@@ -434,8 +521,16 @@ class UnconfiguredVectorStore:
     async def delete_document(self, *, tenant_id: str, document_id: str) -> None:
         return None
 
+    async def count_document_vectors(self, *, tenant_id: str, document_id: str) -> int:
+        return 0
+
     async def set_document_collection(
         self, *, tenant_id: str, document_id: str, collection_id: str | None
+    ) -> None:
+        return None
+
+    async def sync_document_access(
+        self, *, tenant_id: str, document_id: str, revoked_user_ids: list[str]
     ) -> None:
         return None
 
@@ -453,6 +548,7 @@ class UnconfiguredVectorStore:
         document_ids: list[str] | None = None,
         top_k: int = 8,
         extra_filter: dict[str, Any] | None = None,
+        exclude_user_id: str | None = None,
     ) -> list[RetrievedChunk]:
         raise ServiceNotConfiguredError("SERVICE_NOT_CONFIGURED", "QDRANT_URL is not configured.")
 

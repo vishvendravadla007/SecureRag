@@ -8,9 +8,11 @@ from fastapi import APIRouter, Request, Response, status
 
 from app.core.dependencies import (
     AppSettings,
+    CurrentMembership,
     CurrentTenant,
     CurrentUser,
     DbSession,
+    ReleCacheDep,
     VectorStoreDep,
     client_context,
 )
@@ -21,7 +23,11 @@ from app.schemas.chat import (
     FeedbackIn,
     MessageCreateIn,
 )
+from app.schemas.cleve import CleveMessageVerifyOut
+from app.schemas.rele import MessageLineageOut, MessageRevalidationOut
 from app.services.chat_service import ChatService
+from app.services.cleve_service import CleveService
+from app.services.rele_service import ReleLineageService
 
 chat_router = APIRouter(prefix="/chat", tags=["Chat"])
 
@@ -30,9 +36,14 @@ chat_router = APIRouter(prefix="/chat", tags=["Chat"])
     "/conversations", response_model=list[ConversationOut], summary="List conversations"
 )
 async def list_conversations(
-    tenant: CurrentTenant, user: CurrentUser, db: DbSession
+    tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
+    db: DbSession,
 ) -> list[ConversationOut]:
-    return await ChatService(db).list_conversations(tenant=tenant, user=user)
+    return await ChatService(db).list_conversations(
+        tenant=tenant, user=user, role=membership.role
+    )
 
 
 @chat_router.post(
@@ -61,10 +72,11 @@ async def get_conversation(
     conversation_id: UUID,
     tenant: CurrentTenant,
     user: CurrentUser,
+    membership: CurrentMembership,
     db: DbSession,
 ) -> ConversationOut:
     return await ChatService(db).get_conversation(
-        tenant=tenant, user=user, conversation_id=conversation_id
+        tenant=tenant, user=user, conversation_id=conversation_id, role=membership.role
     )
 
 
@@ -97,9 +109,11 @@ async def persist_message(
     request: Request,
     tenant: CurrentTenant,
     user: CurrentUser,
+    membership: CurrentMembership,
     db: DbSession,
     settings: AppSettings,
     vector_store: VectorStoreDep,
+    rele_cache: ReleCacheDep,
 ) -> ChatMessageOut:
     """Question flow (``role="user"``): retrieve authorized chunks, generate a
     grounded answer through the configured provider, attach citations built
@@ -115,13 +129,16 @@ async def persist_message(
     if payload.role == "user":
         await request.app.state.rate_limiter.check(str(user.id), scope="search")
     ip_address, user_agent = client_context(request)
-    return await ChatService(db, settings=settings, vector_store=vector_store).persist_message(
+    return await ChatService(
+        db, settings=settings, vector_store=vector_store, cache=rele_cache
+    ).persist_message(
         tenant=tenant,
         user=user,
         conversation_id=conversation_id,
         payload=payload,
         ip_address=ip_address,
         user_agent=user_agent,
+        role=membership.role,
     )
 
 
@@ -141,3 +158,77 @@ async def submit_feedback(
         tenant=tenant, user=user, message_id=message_id, payload=payload
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@chat_router.get(
+    "/messages/{message_id}/lineage",
+    response_model=MessageLineageOut,
+    summary="Inspect authorized evidence lineage and claims for an AI message",
+)
+async def get_message_lineage(
+    message_id: UUID,
+    tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
+    db: DbSession,
+) -> MessageLineageOut:
+    return await ReleLineageService(db).get_message_lineage(
+        tenant=tenant,
+        user=user,
+        role=membership.role,
+        message_id=message_id,
+    )
+
+
+@chat_router.post(
+    "/messages/{message_id}/revalidate",
+    response_model=MessageRevalidationOut,
+    summary="Revalidate affected claims against currently authorized evidence",
+)
+async def revalidate_message(
+    message_id: UUID,
+    request: Request,
+    tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
+    db: DbSession,
+    settings: AppSettings,
+    vector_store: VectorStoreDep,
+    rele_cache: ReleCacheDep,
+) -> MessageRevalidationOut:
+    ip_address, user_agent = client_context(request)
+    return await ReleLineageService(
+        db, settings=settings, vector_store=vector_store, cache=rele_cache
+    ).revalidate_message(
+        tenant=tenant,
+        user=user,
+        role=membership.role,
+        message_id=message_id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+
+@chat_router.post(
+    "/messages/{message_id}/verify-claims",
+    response_model=CleveMessageVerifyOut,
+    summary="Run real-time claim-level evidence verification on an assistant message",
+)
+async def verify_message_claims(
+    message_id: UUID,
+    request: Request,
+    tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
+    db: DbSession,
+    settings: AppSettings,
+) -> CleveMessageVerifyOut:
+    ip_address, user_agent = client_context(request)
+    return await CleveService(db, settings=settings).verify_stored_message(
+        tenant=tenant,
+        user=user,
+        role=membership.role,
+        message_id=message_id,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )

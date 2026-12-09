@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
 from sqlalchemy import (
     JSON,
     BigInteger,
+    DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -16,7 +19,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import Base, TimestampMixin, UUIDPk
+from app.models.base import Base, TimestampMixin, UUIDPk, utcnow
 
 
 class Collection(Base, UUIDPk, TimestampMixin):
@@ -39,6 +42,8 @@ class Document(Base, UUIDPk, TimestampMixin):
     __table_args__ = (
         Index("ix_documents_tenant_collection", "tenant_id", "collection_id"),
         Index("ix_documents_tenant_status", "tenant_id", "status"),
+        Index("ix_documents_tenant_sha256", "tenant_id", "content_sha256"),
+        Index("ix_documents_tenant_sec_status", "tenant_id", "security_status"),
     )
 
     tenant_id: Mapped[uuid.UUID] = mapped_column(
@@ -63,21 +68,47 @@ class Document(Base, UUIDPk, TimestampMixin):
     page_count: Mapped[int] = mapped_column(default=0, nullable=False)
     chunk_count: Mapped[int] = mapped_column(default=0, nullable=False)
     tags: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    # KBPDE integrity & security summary (authoritative in PostgreSQL)
+    content_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    version_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    trust_score: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    risk_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    security_status: Mapped[str] = mapped_column(
+        String(24), default="VERIFIED", index=True, nullable=False
+    )
 
 
 class DocumentPermission(Base, UUIDPk, TimestampMixin):
-    """Explicit access grants for a document.
+    """Explicit access grants and user-level revocations for a document.
 
-    * ``user_id`` set            → this user may access the document
-    * ``role`` set               → members with this role may access it
-    * both NULL                  → everyone in the tenant may access it
+    * ``user_id`` set + ``status == "ACTIVE"``  → user may access the document
+    * ``user_id`` set + ``status == "REVOKED"`` → user access is explicitly revoked
+      (overrides role/org-wide/creator visibility; fail-closed)
+    * ``role`` set + ``status == "ACTIVE"``     → members with this role may access
+    * both NULL + ``status == "ACTIVE"``        → everyone in the tenant may access
     """
 
     __tablename__ = "document_permissions"
     __table_args__ = (
         UniqueConstraint("document_id", "user_id", "role", name="uq_document_permission"),
+        Index(
+            "ix_document_permissions_doc_user_status",
+            "document_id",
+            "user_id",
+            "status",
+        ),
+        Index(
+            "ix_document_permissions_tenant_doc_user_status",
+            "tenant_id",
+            "document_id",
+            "user_id",
+            "status",
+        ),
     )
 
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("tenants.id", ondelete="CASCADE"), index=True, nullable=True
+    )
     document_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("documents.id", ondelete="CASCADE"), index=True, nullable=False
     )
@@ -85,6 +116,25 @@ class DocumentPermission(Base, UUIDPk, TimestampMixin):
         Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=True
     )
     role: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    permission_level: Mapped[str] = mapped_column(
+        String(16), default="READ", nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), default="ACTIVE", index=True, nullable=False
+    )
+    granted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, nullable=False
+    )
+    granted_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    revoked_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    revocation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class DocumentChunk(Base, UUIDPk, TimestampMixin):

@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from app.schemas.common import APIModel, UTCDateTime
+from app.schemas.rele import AnswerClaimOut
 
 
 class ChatMessageOut(APIModel):
@@ -19,6 +20,10 @@ class ChatMessageOut(APIModel):
     latency_ms: int | None = None
     token_count: int | None = None
     feedback: Literal["up", "down"] | None = None
+    revalidation_required: bool = False
+    has_conflicting_evidence: bool = False
+    revoked_citation_count: int = 0
+    claims: list[AnswerClaimOut] | None = None
 
 
 class ConversationOut(APIModel):

@@ -16,6 +16,7 @@ together with any staged rows.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,6 +81,10 @@ class IngestionPipeline:
         file_name: str,
         content: bytes,
         document_meta: dict[str, Any] | None = None,
+        pre_index_hook: Callable[
+            [list[Chunk], list[list[float]], list[dict[str, Any]]], Awaitable[bool]
+        ]
+        | None = None,
     ) -> IngestionResult:
         """Index one document. ``tenant_id`` is server-derived, never client input."""
         segments = await self.processor.process(
@@ -104,6 +109,22 @@ class IngestionPipeline:
             )
             for chunk in chunks
         ]
+
+        if pre_index_hook is not None:
+            should_index = await pre_index_hook(chunks, vectors, payloads)
+            if not should_index:
+                # Quarantined/blocked by KBPDE: ensure no stale searchable chunks
+                # survive in vector/lexical indexes while raw file bytes remain stored.
+                await self.lexical_index.delete_document(
+                    tenant_id=tenant_id, document_id=document_id
+                )
+                await self.vector_store.delete_document(
+                    tenant_id=tenant_id, document_id=document_id
+                )
+                return IngestionResult(
+                    chunk_count=0,
+                    page_count=max((chunk.page for chunk in chunks), default=1),
+                )
 
         # lexical FIRST — a lexical failure aborts before any Qdrant mutation;
         # a later Qdrant failure is undone by the caller's rollback, which

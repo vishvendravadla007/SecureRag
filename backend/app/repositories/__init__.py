@@ -181,13 +181,35 @@ class DocumentRepository:
         )
 
     @staticmethod
+    def not_revoked_clause(user_id: uuid.UUID):
+        """Explicit user revocation overrides role, org-wide, creator, and admin access."""
+        revoked_user = (
+            select(DocumentPermission.id)
+            .where(
+                DocumentPermission.document_id == Document.id,
+                DocumentPermission.user_id == user_id,
+                DocumentPermission.status == "REVOKED",
+            )
+            .exists()
+        )
+        return ~revoked_user
+
+    @staticmethod
+    def not_blocked_by_kbpde_clause():
+        """Exclude quarantined, rejected, deleting, or fail-closed failed-analysis docs."""
+        return Document.security_status.notin_(
+            ("QUARANTINED", "REJECTED", "ANALYSIS_FAILED", "DELETING")
+        )
+
+    @staticmethod
     def visibility_clause(user_id: uuid.UUID, role_value: str):
-        """Rows the viewer may read: own documents, explicit grants, org-wide."""
+        """Rows the viewer may read: not revoked, and own/active-grant/org-wide."""
         perm_user = (
             select(DocumentPermission.id)
             .where(
                 DocumentPermission.document_id == Document.id,
                 DocumentPermission.user_id == user_id,
+                DocumentPermission.status == "ACTIVE",
             )
             .exists()
         )
@@ -196,6 +218,7 @@ class DocumentRepository:
             .where(
                 DocumentPermission.document_id == Document.id,
                 DocumentPermission.role == role_value,
+                DocumentPermission.status == "ACTIVE",
             )
             .exists()
         )
@@ -205,10 +228,13 @@ class DocumentRepository:
                 DocumentPermission.document_id == Document.id,
                 DocumentPermission.user_id.is_(None),
                 DocumentPermission.role.is_(None),
+                DocumentPermission.status == "ACTIVE",
             )
             .exists()
         )
-        return or_(Document.created_by == user_id, perm_user, perm_role, perm_global)
+        return DocumentRepository.not_revoked_clause(user_id) & or_(
+            Document.created_by == user_id, perm_user, perm_role, perm_global
+        )
 
     async def list(
         self,
@@ -221,6 +247,7 @@ class DocumentRepository:
         file_type: str | None = None,
         status: str | None = None,
         visibility: tuple[uuid.UUID, str] | None = None,
+        exclude_revoked_for: uuid.UUID | None = None,
         offset: int = 0,
         limit: int | None = None,
     ) -> tuple[list[tuple[Document, User | None, Collection | None]], int]:
@@ -232,6 +259,8 @@ class DocumentRepository:
         query = self._base().where(Document.tenant_id == tenant_id)
         if visibility is not None:
             query = query.where(self.visibility_clause(*visibility))
+        elif exclude_revoked_for is not None:
+            query = query.where(self.not_revoked_clause(exclude_revoked_for))
         if search:
             query = query.where(
                 or_(ilike(Document.name, search), ilike(User.name, search))

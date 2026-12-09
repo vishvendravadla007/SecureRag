@@ -14,6 +14,7 @@ from app.core.dependencies import (
     CurrentTenant,
     CurrentUser,
     DbSession,
+    ReleCacheDep,
     StorageDep,
     VectorStoreDep,
     client_context,
@@ -30,7 +31,15 @@ from app.schemas.document import (
     DocumentPermissionsOut,
     DocumentUpdateIn,
 )
+from app.schemas.rele import (
+    DocumentRevocationsOut,
+    GrantAccessIn,
+    GrantAccessOut,
+    RevokeAccessIn,
+    RevokeAccessOut,
+)
 from app.services.document_service import DocumentService
+from app.services.rele_service import ReleService
 from app.services.storage import MEDIA_TYPES_BY_EXTENSION
 
 documents_router = APIRouter(prefix="/documents", tags=["Documents"])
@@ -273,12 +282,18 @@ async def delete_document(
     user: CurrentUser,
     membership: CurrentMembership,
     db: DbSession,
+    settings: AppSettings,
     vector_store: VectorStoreDep,
     storage: StorageDep,
+    rele_cache: ReleCacheDep,
 ) -> Response:
     ip_address, user_agent = client_context(request)
     await DocumentService(
-        db, vector_store=vector_store, storage=storage
+        db,
+        settings=settings,
+        vector_store=vector_store,
+        storage=storage,
+        cache=rele_cache,
     ).delete_document(
         tenant=tenant,
         user=user,
@@ -367,4 +382,84 @@ async def document_pages(
 ) -> list[DocumentPageOut]:
     return await DocumentService(db).document_pages(
         tenant=tenant, user=user, role=membership.role, document_id=document_id
+    )
+
+
+@documents_router.post(
+    "/{document_id}/revoke-access",
+    response_model=RevokeAccessOut,
+    summary="Revoke a user's access to this document (RELE)",
+)
+async def revoke_document_access(
+    document_id: UUID,
+    payload: RevokeAccessIn,
+    request: Request,
+    tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
+    db: DbSession,
+    vector_store: VectorStoreDep,
+    rele_cache: ReleCacheDep,
+) -> RevokeAccessOut:
+    ip_address, user_agent = client_context(request)
+    return await ReleService(
+        db, vector_store=vector_store, cache=rele_cache
+    ).revoke_access(
+        tenant=tenant,
+        actor=user,
+        actor_role=membership.role,
+        document_id=document_id,
+        payload=payload,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+
+@documents_router.post(
+    "/{document_id}/grant-access",
+    response_model=GrantAccessOut,
+    summary="Grant or restore a user's access to this document (RELE)",
+)
+async def grant_document_access(
+    document_id: UUID,
+    payload: GrantAccessIn,
+    request: Request,
+    tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
+    db: DbSession,
+    vector_store: VectorStoreDep,
+    rele_cache: ReleCacheDep,
+) -> GrantAccessOut:
+    ip_address, user_agent = client_context(request)
+    return await ReleService(
+        db, vector_store=vector_store, cache=rele_cache
+    ).grant_access(
+        tenant=tenant,
+        actor=user,
+        actor_role=membership.role,
+        document_id=document_id,
+        payload=payload,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+
+@documents_router.get(
+    "/{document_id}/revocations",
+    response_model=DocumentRevocationsOut,
+    summary="Inspect user grants, revocations and outbox sync status for a document",
+)
+async def document_revocations(
+    document_id: UUID,
+    tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
+    db: DbSession,
+) -> DocumentRevocationsOut:
+    return await ReleService(db).list_document_revocations(
+        tenant=tenant,
+        actor=user,
+        actor_role=membership.role,
+        document_id=document_id,
     )

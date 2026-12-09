@@ -3,19 +3,24 @@
 import * as React from "react";
 import { toast } from "sonner";
 import {
+  AlertTriangle,
   Bot,
   Check,
   Copy,
   RefreshCw,
   Share2,
+  ShieldAlert,
+  ShieldCheck,
   ThumbsDown,
   ThumbsUp,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { cn, formatTime, initials } from "@/lib/utils";
 import { copyToClipboard } from "@/lib/clipboard";
 import { Markdown } from "@/components/chat/markdown";
 import { CitationChip, CitationSource } from "@/components/chat/citation";
+import { useMessageLineage, useVerifyMessageClaims } from "@/lib/queries";
 import type { ChatMessage, Citation } from "@/lib/types";
 
 interface MessageProps {
@@ -25,6 +30,8 @@ interface MessageProps {
   onCitationClick: (citation: Citation) => void;
   onFeedback?: (id: string, feedback: "up" | "down") => void;
   onRegenerate?: (id: string) => void;
+  onRevalidate?: (id: string) => void;
+  revalidating?: boolean;
   suggestedFollowUps?: string[];
   onFollowUp?: (question: string) => void;
 }
@@ -36,10 +43,15 @@ export function Message({
   onCitationClick,
   onFeedback,
   onRegenerate,
+  onRevalidate,
+  revalidating,
   suggestedFollowUps,
   onFollowUp,
 }: MessageProps) {
   const [copied, setCopied] = React.useState(false);
+  const [showLineage, setShowLineage] = React.useState(false);
+  const lineageQuery = useMessageLineage(message.id, showLineage && !streaming);
+  const verifyClaimsMutation = useVerifyMessageClaims();
 
   const copy = async () => {
     const ok = await copyToClipboard(message.content);
@@ -104,6 +116,46 @@ export function Message({
           {message.latencyMs ? <span>{message.latencyMs} ms</span> : null}
           <span>{formatTime(message.createdAt)}</span>
         </div>
+
+        {message.hasConflictingEvidence ? (
+          <div
+            role="status"
+            className="mb-3 flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+            <span>
+              Disputed knowledge notice: supporting evidence for this response involves an open
+              conflict between documents. Verify critical policy figures before acting on them.
+            </span>
+          </div>
+        ) : null}
+
+        {message.revalidationRequired || (message.revokedCitationCount ?? 0) > 0 ? (
+          <div
+            role="status"
+            className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+              <span>
+                Evidence changed: access to {message.revokedCitationCount ?? 1} supporting
+                source(s) was revoked. Revalidate claims against currently authorized evidence.
+              </span>
+            </div>
+            {onRevalidate ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs"
+                disabled={revalidating}
+                onClick={() => onRevalidate(message.id)}
+              >
+                {revalidating ? "Revalidating…" : "Revalidate answer"}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
 
         <Markdown
           content={message.content}
@@ -178,6 +230,126 @@ export function Message({
             <ActionButton label="Copy with sources" onClick={() => void share()}>
               <Share2 className="h-3.5 w-3.5" />
             </ActionButton>
+            <ActionButton
+              label={showLineage ? "Hide lineage" : "Evidence lineage"}
+              active={showLineage}
+              onClick={() => setShowLineage((current) => !current)}
+            >
+              {message.revalidationRequired ? (
+                <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              )}
+            </ActionButton>
+            {onRevalidate && (message.revalidationRequired || showLineage) ? (
+              <ActionButton
+                label={revalidating ? "Revalidating…" : "Revalidate"}
+                onClick={() => onRevalidate(message.id)}
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", revalidating && "animate-spin")} />
+              </ActionButton>
+            ) : null}
+          </div>
+        ) : null}
+
+        {showLineage && !streaming ? (
+          <div className="mt-3 space-y-3 rounded-xl border bg-muted/20 p-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-semibold uppercase tracking-wide text-muted-foreground">
+                Claim Verification &amp; Evidence Lineage
+              </p>
+              <div className="flex items-center gap-2">
+                {lineageQuery.isFetching ? (
+                  <span className="text-muted-foreground">Checking current permissions…</span>
+                ) : null}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-[11px]"
+                  disabled={verifyClaimsMutation.isPending}
+                  onClick={() => verifyClaimsMutation.mutate(message.id)}
+                >
+                  {verifyClaimsMutation.isPending ? "Verifying…" : "Verify Claims"}
+                </Button>
+              </div>
+            </div>
+            {lineageQuery.isError ? (
+              <p className="text-destructive">Unable to load evidence lineage.</p>
+            ) : (
+              <>
+                {(lineageQuery.data?.claims ?? message.claims ?? []).length > 0 ? (
+                  <div className="space-y-2">
+                    {(lineageQuery.data?.claims ?? message.claims ?? []).map((claim) => {
+                      const cleveStatus = claim.cleveStatus ?? "SUPPORTED";
+                      const cleveVariant =
+                        cleveStatus === "SUPPORTED"
+                          ? "outline"
+                          : cleveStatus === "PARTIALLY_SUPPORTED" ||
+                              cleveStatus === "NOT_VERIFIABLE"
+                            ? "secondary"
+                            : "destructive";
+                      return (
+                        <div key={claim.id} className="rounded-lg border bg-background/70 p-2.5">
+                          <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-muted-foreground">
+                              Claim #{claim.claimIndex}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge variant={cleveVariant} className="text-[10px]">
+                                {cleveStatus}
+                              </Badge>
+                              <Badge
+                                variant={
+                                  claim.verificationStatus === "VERIFIED"
+                                    ? "outline"
+                                    : claim.verificationStatus === "REVALIDATION_REQUIRED"
+                                      ? "secondary"
+                                      : "destructive"
+                                }
+                                className="text-[10px]"
+                              >
+                                RELE: {claim.verificationStatus}
+                              </Badge>
+                            </div>
+                          </div>
+                          <p className="text-foreground">
+                            {claim.validatedText || claim.revalidatedText || claim.claimText}
+                          </p>
+                          {claim.verificationExplanation ? (
+                            <p className="mt-1 text-[11px] text-muted-foreground">
+                              {claim.verificationExplanation}
+                            </p>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-muted-foreground">No claim breakdown stored for this message.</p>
+                )}
+
+                {(lineageQuery.data?.lineage ?? []).length > 0 ? (
+                  <div className="space-y-1 border-t pt-2">
+                    <p className="font-medium text-muted-foreground">Supporting chunks</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(lineageQuery.data?.lineage ?? []).map((item) => (
+                        <Badge
+                          key={item.id}
+                          variant={item.authorizedForViewer ? "secondary" : "destructive"}
+                          className="text-[10px] font-normal"
+                        >
+                          {item.authorizedForViewer
+                            ? `${item.documentName ?? "Document"} (v${item.documentVersion ?? 1}) · p.${item.pageNumber}`
+                            : item.evidenceStatus === "DELETED"
+                              ? "Deleted source redacted"
+                              : "Revoked source redacted"}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </>
+            )}
           </div>
         ) : null}
 

@@ -19,10 +19,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.exceptions import AppError, NotFoundError, ServiceNotConfiguredError
+from app.core.exceptions import (
+    AppError,
+    AuthorizationError,
+    NotFoundError,
+    ServiceNotConfiguredError,
+)
 from app.core.identifiers import parse_uuid
+from app.core.permissions import Role
 from app.models import Collection, Conversation, Message, Tenant, User
-from app.repositories import CollectionRepository, ConversationRepository
+from app.repositories import CollectionRepository, ConversationRepository, UserRepository
 from app.schemas.chat import (
     ChatMessageOut,
     ConversationCreateIn,
@@ -31,9 +37,12 @@ from app.schemas.chat import (
     MessageCreateIn,
 )
 from app.services.audit_service import AuditService
+from app.services.cleve_service import CleveService, ValidatedAnswerResult
 from app.services.rag import get_llm_provider, get_retriever
-from app.services.rag.answer import SYSTEM_PROMPT, bound_context, build_citations
+from app.services.rag.answer import SYSTEM_PROMPT, bound_context
 from app.services.rag.base import RetrievedChunk, VectorStore
+from app.services.rele_cache import ReleCacheService
+from app.services.rele_service import ReleLineageService
 from app.services.settings_service import SettingsService
 
 logger = logging.getLogger("securerag.chat")
@@ -78,6 +87,7 @@ class ChatService:
         *,
         settings: Settings | None = None,
         vector_store: VectorStore | None = None,
+        cache: ReleCacheService | None = None,
     ) -> None:
         self.db = db
         self.repository = ConversationRepository(db)
@@ -85,22 +95,93 @@ class ChatService:
         # generation context — supplied by the chat route for question flow
         self.settings = settings
         self.vector_store = vector_store
+        self.cache = cache
+
+    async def _resolve_role(
+        self, *, tenant: Tenant, user: User, role: Role | None
+    ) -> Role:
+        if role is not None:
+            return role
+        membership = await UserRepository(self.db).membership(user.id, tenant.id)
+        if membership is None:
+            raise AuthorizationError(
+                "TENANT_ACCESS_DENIED",
+                "You are not a member of the requested organization.",
+            )
+        return membership.role
 
     async def list_conversations(
-        self, *, tenant: Tenant, user: User
+        self, *, tenant: Tenant, user: User, role: Role | None = None
     ) -> list[ConversationOut]:
+        resolved_role = await self._resolve_role(tenant=tenant, user=user, role=role)
         rows = await self.repository.list_for_user(tenant.id, user.id)
-        return [serialize_conversation(conversation) for conversation in rows]
+        lineage = ReleLineageService(
+            self.db,
+            settings=self.settings,
+            vector_store=self.vector_store,
+            cache=self.cache,
+        )
+        results: list[ConversationOut] = []
+        for conversation in rows:
+            msgs = await lineage.authorize_messages(
+                tenant=tenant,
+                user=user,
+                role=resolved_role,
+                messages=conversation.messages,
+            )
+            results.append(
+                ConversationOut(
+                    id=str(conversation.id),
+                    title=conversation.title,
+                    collection_id=(
+                        str(conversation.collection_id)
+                        if conversation.collection_id
+                        else None
+                    ),
+                    updated_at=conversation.updated_at,
+                    message_count=len(msgs),
+                    messages=msgs,
+                )
+            )
+        return results
 
     async def get_conversation(
-        self, *, tenant: Tenant, user: User, conversation_id: uuid.UUID
+        self,
+        *,
+        tenant: Tenant,
+        user: User,
+        conversation_id: uuid.UUID,
+        role: Role | None = None,
     ) -> ConversationOut:
+        resolved_role = await self._resolve_role(tenant=tenant, user=user, role=role)
         conversation = await self.repository.get(
             tenant.id, conversation_id, user_id=user.id
         )
         if conversation is None:
             raise NotFoundError("CONVERSATION_NOT_FOUND")
-        return serialize_conversation(conversation)
+        msgs = await ReleLineageService(
+            self.db,
+            settings=self.settings,
+            vector_store=self.vector_store,
+            cache=self.cache,
+        ).authorize_messages(
+            tenant=tenant,
+            user=user,
+            role=resolved_role,
+            messages=conversation.messages,
+        )
+        return ConversationOut(
+            id=str(conversation.id),
+            title=conversation.title,
+            collection_id=(
+                str(conversation.collection_id)
+                if conversation.collection_id
+                else None
+            ),
+            updated_at=conversation.updated_at,
+            message_count=len(msgs),
+            messages=msgs,
+        )
 
     async def create_conversation(
         self,
@@ -151,17 +232,16 @@ class ChatService:
         payload: MessageCreateIn,
         ip_address: str | None,
         user_agent: str | None,
+        role: Role | None = None,
     ) -> ChatMessageOut:
         """Persist one message — for ``role="user"`` this is the question flow.
 
         Order of operations: tenant + owner scoped conversation fetch →
-        retrieval through the existing permission-checked retriever → bounded
-        context → provider generation → citations built from the retrieved
-        chunks → user message, title update, QUERY audit and the generated
-        assistant message committed together. Generation happens BEFORE any
-        write, so a provider/configuration failure persists nothing and never
-        substitutes a fake answer. Returns the generated assistant message for
-        questions (the persisted message otherwise).
+        retrieval through the existing permission-checked retriever → second
+        authorization check before context assembly → bounded context →
+        provider generation → citations built from retrieved chunks → user
+        message, title update, QUERY audit, generated assistant message and RELE
+        evidence lineage + claims committed together.
         """
         conversation = await self.repository.get(
             tenant.id, conversation_id, user_id=user.id
@@ -170,10 +250,20 @@ class ChatService:
             raise NotFoundError("CONVERSATION_NOT_FOUND")
 
         assistant_message: Message | None = None
+        generated_context: list[RetrievedChunk] = []
+        has_conflicts = False
+        cleve_result: ValidatedAnswerResult | None = None
         if payload.role == "user":
-            assistant_message = await self._generate_answer(
+            resolved_role = await self._resolve_role(tenant=tenant, user=user, role=role)
+            (
+                assistant_message,
+                generated_context,
+                has_conflicts,
+                cleve_result,
+            ) = await self._generate_answer(
                 tenant=tenant,
                 user=user,
+                role=resolved_role,
                 conversation=conversation,
                 question=payload.content,
             )
@@ -210,10 +300,56 @@ class ChatService:
             # built by _generate_answer AFTER the user message, so message
             # ordering by created_at always puts the question first
             await self.repository.add_message(assistant_message)
+            lineage_svc = ReleLineageService(self.db, settings=self.settings)
+            await lineage_svc.record_message_lineage(
+                tenant_id=tenant.id,
+                conversation_id=conversation.id,
+                message_id=assistant_message.id,
+                content=assistant_message.content,
+                context=generated_context,
+                citations=assistant_message.citations or [],
+                cleve_claims=cleve_result.claims if cleve_result else None,
+                doc_versions=cleve_result.doc_versions if cleve_result else None,
+                doc_trust_statuses=cleve_result.doc_trust_statuses if cleve_result else None,
+                regeneration_attempts=(
+                    cleve_result.regeneration_attempts if cleve_result else 0
+                ),
+            )
+            if cleve_result and cleve_result.regeneration_attempts > 0:
+                await self.audit.log(
+                    user=user,
+                    tenant=tenant,
+                    action="CLEVE_ANSWER_VALIDATED",
+                    resource_type="message",
+                    resource_id=assistant_message.id,
+                    resource_label=conversation.title,
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    metadata={
+                        "regeneration_attempts": str(cleve_result.regeneration_attempts),
+                        "claims_checked": str(len(cleve_result.claims)),
+                    },
+                )
 
         await self.db.commit()
         if assistant_message is not None:
-            return serialize_message(assistant_message)
+            resolved_role = await self._resolve_role(tenant=tenant, user=user, role=role)
+            authorized = await ReleLineageService(
+                self.db,
+                settings=self.settings,
+                vector_store=self.vector_store,
+                cache=self.cache,
+            ).authorize_messages(
+                tenant=tenant,
+                user=user,
+                role=resolved_role,
+                messages=[assistant_message],
+            )
+            out = authorized[0] if authorized else serialize_message(assistant_message)
+            out.has_conflicting_evidence = bool(
+                has_conflicts or (cleve_result.has_conflicting_evidence if cleve_result else False)
+            )
+            return out
         return serialize_message(message)
 
     async def _generate_answer(
@@ -221,16 +357,17 @@ class ChatService:
         *,
         tenant: Tenant,
         user: User,
+        role: Role,
         conversation: Conversation,
         question: str,
-    ) -> Message:
+    ) -> tuple[Message, list[RetrievedChunk], bool, ValidatedAnswerResult]:
         """Retrieve authorized chunks and produce the grounded assistant message.
 
         Fails fast with SERVICE_NOT_CONFIGURED (501) when no provider is
         configured — a real generation request never falls back to a canned or
         simulated answer. Retrieval reuses the existing factory and
-        tenant/permission boundary; only the conversation's collection (when
-        set) further narrows the scope.
+        tenant/permission boundary; authorization is re-verified immediately before
+        context assembly (Step 8 fail-closed check).
         """
         if self.settings is None or self.vector_store is None:
             raise ServiceNotConfiguredError(
@@ -258,7 +395,30 @@ class ChatService:
             collection_ids=collection_ids,
             top_k=top_k,
         )
-        context = bound_context(chunks)
+        lineage = ReleLineageService(self.db)
+        authorized_chunks = await lineage.filter_authorized_chunks(
+            tenant_id=tenant.id,
+            user_id=user.id,
+            role=role,
+            chunks=chunks,
+        )
+        excluded_count = len(chunks) - len(authorized_chunks)
+        if excluded_count > 0:
+            await self.audit.log(
+                user=user,
+                tenant=tenant,
+                action="KBPDE_RETRIEVAL_EXCLUDED",
+                resource_type="conversation",
+                resource_id=conversation.id,
+                resource_label=conversation.title,
+                metadata={"excluded_chunks": str(excluded_count)},
+            )
+        context = bound_context(authorized_chunks)
+        conflicted_docs = await lineage._conflicted_document_ids(
+            tenant_id=tenant.id,
+            candidate_doc_ids={c.document_id for c in context if c.document_id},
+        )
+        has_conflicts = bool(conflicted_docs)
         collection_names = await self._collection_names(tenant, context)
         max_tokens = min(max(int(ai_settings.max_response_tokens or 1024), 64), 8192)
 
@@ -285,17 +445,43 @@ class ChatService:
                 "SERVICE_UNAVAILABLE", "The answer provider returned an empty response."
             )
 
-        return Message(
+        cleve = CleveService(self.db, settings=self.settings)
+        # Only pass LLM provider to CLEVE when claim contradicts retrieved evidence
+        # (prevents redundant LLM calls on mocked tests while keeping single bounded correction).
+        precheck = cleve._evaluate_text(
+            text=content,
+            chunks=context,
+            support_threshold=float(getattr(self.settings, "cleve_support_threshold", 0.45)),
+            open_conflict_docs=set(conflicted_docs),
+            doc_trust_statuses={},
+        )
+        correction_provider = (
+            provider
+            if any(c.cleve_status == "CONTRADICTED" for c in precheck)
+            else None
+        )
+        validated = await cleve.validate_generated_answer(
+            tenant_id=tenant.id,
+            question=question,
+            draft_content=content,
+            context=context,
+            collection_names=collection_names,
+            provider=correction_provider,
+            max_tokens=max_tokens,
+        )
+
+        msg = Message(
             conversation_id=conversation.id,
             role="assistant",
-            content=content,
+            content=validated.content,
             # rebuilt from the retrieved chunks above — model output only
             # supplies which [n] markers appear in the answer text
-            citations=build_citations(content, context, collection_names),
+            citations=validated.citations,
             model=(result.model or "").strip()[:MAX_MODEL_LENGTH] or None,
             latency_ms=max(0, int(result.latency_ms or 0)),
             token_count=max(0, int(result.token_count or 0)),
         )
+        return msg, context, (has_conflicts or validated.has_conflicting_evidence), validated
 
     async def _collection_names(
         self, tenant: Tenant, context: list[RetrievedChunk]

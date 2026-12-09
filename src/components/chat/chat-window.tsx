@@ -38,6 +38,7 @@ import {
   useConversations,
   useDeleteConversation,
   useDocument,
+  useRevalidateMessage,
 } from "@/lib/queries";
 import { suggestedQuestions as mockSuggestedQuestions } from "@/lib/mock/conversations";
 import type { ChatMessage, Citation, Collection, Conversation } from "@/lib/types";
@@ -80,6 +81,7 @@ export function ChatWindow() {
   const collections = useCollections();
   const focusedDocument = useDocument(documentParam ?? "");
   const deleteConversation = useDeleteConversation();
+  const revalidateMutation = useRevalidateMessage();
 
   const [conversations, setConversations] = React.useState<Conversation[] | null>(null);
   const [activeId, setActiveId] = React.useState<string | null>(null);
@@ -292,6 +294,23 @@ export function ChatWindow() {
       });
   };
 
+  const handleRevalidate = (messageId: string) => {
+    const convId = activeId;
+    revalidateMutation.mutate(messageId, {
+      onSuccess: (res) => {
+        if (convId) {
+          patchMessage(convId, messageId, {
+            content: res.content,
+            citations: res.citations,
+            revalidationRequired: res.revalidationRequired,
+            revokedCitationCount: 0,
+            claims: res.claims,
+          });
+        }
+      },
+    });
+  };
+
   const selectConversation = async (id: string) => {
     setActiveId(id);
     setMobileListOpen(false);
@@ -445,6 +464,10 @@ export function ChatWindow() {
                   onCitationClick={(citation) => setActiveCitation(citation)}
                   onFeedback={handleFeedback}
                   onRegenerate={regenerate}
+                  onRevalidate={handleRevalidate}
+                  revalidating={
+                    revalidateMutation.isPending && revalidateMutation.variables === message.id
+                  }
                   suggestedFollowUps={
                     showFollowUps && message.id === lastAssistant?.id
                       ? pickFollowUps(message.content)

@@ -48,7 +48,12 @@ class SearchService:
         doc_query = (
             select(Document, Collection.name)
             .outerjoin(Collection, Document.collection_id == Collection.id)
-            .where(Document.tenant_id == tenant.id, Document.name.ilike(pattern))
+            .where(
+                Document.tenant_id == tenant.id,
+                Document.name.ilike(pattern),
+                DocumentRepository.not_revoked_clause(user.id),
+                DocumentRepository.not_blocked_by_kbpde_clause(),
+            )
         )
         if visibility is not None:
             doc_query = doc_query.where(DocumentRepository.visibility_clause(*visibility))
@@ -77,7 +82,10 @@ class SearchService:
             )
         ).scalars().all()
         for collection in collections:
-            count_query = select(Document.id).where(Document.collection_id == collection.id)
+            count_query = select(Document.id).where(
+                Document.collection_id == collection.id,
+                DocumentRepository.not_revoked_clause(user.id),
+            )
             if visibility is not None:
                 count_query = count_query.where(
                     DocumentRepository.visibility_clause(*visibility)

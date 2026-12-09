@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,6 +29,8 @@ from app.db.database import create_engine_and_factory
 from app.middleware.request_context import RequestContextMiddleware
 from app.services.rag import build_vector_store
 from app.services.rate_limit import LoginRateLimiter
+from app.services.rele_cache import ReleCacheService
+from app.services.rele_worker import run_outbox_worker_loop
 from app.services.storage import build_storage
 
 logger = logging.getLogger("securerag.app")
@@ -47,6 +50,11 @@ OPENAPI_TAGS = [
     {"name": "Usage", "description": "Dashboard, usage and activity analytics."},
     {"name": "Settings", "description": "Per-tenant settings screens (frontend contract)."},
     {"name": "Search", "description": "Global search across the organization."},
+    {"name": "RELE", "description": "Revocable Evidence Lineage Engine & outbox management."},
+    {"name": "KBPDE", "description": "Knowledge Base Poisoning Detection and Defense Engine."},
+    {"name": "CLEVE", "description": "Claim-Level Evidence Verification Engine."},
+    {"name": "DDVE", "description": "Distributed Data Deletion Verification Engine."},
+    {"name": "CTILD", "description": "Cross-Tenant Information Leakage Detection and Prevention."},
     {"name": "Health", "description": "Liveness and readiness probes."},
 ]
 
@@ -86,6 +94,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings.database_url, echo=settings.debug
     )
 
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        worker_task = None
+        if settings.app_env != "test":
+            worker_task = asyncio.create_task(
+                run_outbox_worker_loop(
+                    session_factory=application.state.session_factory,
+                    vector_store=application.state.vector_store,
+                    cache=application.state.rele_cache,
+                    settings=settings,
+                    storage=application.state.storage,
+                    poll_interval_seconds=5.0,
+                )
+            )
+        try:
+            yield
+        finally:
+            if worker_task is not None:
+                worker_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker_task
+
     app = FastAPI(
         title=settings.project_name,
         version="1.0.0",
@@ -94,11 +124,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url="/docs",
         redoc_url="/redoc",
         openapi_url="/openapi.json",
+        lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.engine = engine
     app.state.session_factory = session_factory
     app.state.rate_limiter = LoginRateLimiter(settings)
+    app.state.rele_cache = ReleCacheService(settings)
     # one vector store per app instance (per-tenant isolation is enforced in
     # the store itself, never by client input) — never raises at startup
     app.state.vector_store = build_vector_store(settings)

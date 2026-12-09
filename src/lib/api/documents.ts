@@ -2,7 +2,15 @@ import { USE_MOCKS, request, requestBlob, uploadRequest } from "./client";
 import { documents as mockDocuments, documentPages, fallbackPages } from "@/lib/mock/documents";
 import { latency } from "@/lib/mock/utils";
 import { isValidUuid } from "@/lib/upload-workflow";
-import type { AuditEvent, Classification, DocumentRecord, DocumentStatus, FileType } from "@/lib/types";
+import type {
+  AuditEvent,
+  Classification,
+  DocumentRecord,
+  DocumentRevocationsResponse,
+  DocumentStatus,
+  FileType,
+  PermissionLevel,
+} from "@/lib/types";
 
 export interface DocumentFilters {
   search?: string;
@@ -197,6 +205,57 @@ export async function getDocumentPermissions(id: string): Promise<DocumentPermis
     return { id, scope: "members", targets: [] };
   }
   return request<DocumentPermissionPolicy>(`/documents/${id}/permissions`);
+}
+
+export async function getDocumentRevocations(
+  id: string,
+): Promise<DocumentRevocationsResponse> {
+  if (USE_MOCKS) {
+    await latency(150, 300);
+    return { documentId: id, entries: [], events: [] };
+  }
+  return request<DocumentRevocationsResponse>(`/documents/${id}/revocations`);
+}
+
+export async function revokeDocumentAccess(
+  id: string,
+  input: { userId: string; reason?: string },
+) {
+  if (USE_MOCKS) {
+    await latency(250, 450);
+    return { documentId: id, userId: input.userId, permissionStatus: "REVOKED" as const };
+  }
+  return request<{
+    documentId: string;
+    userId: string;
+    permissionStatus: "REVOKED";
+    idempotent: boolean;
+  }>(`/documents/${id}/revoke-access`, {
+    method: "POST",
+    body: { userId: input.userId, reason: input.reason },
+  });
+}
+
+export async function grantDocumentAccess(
+  id: string,
+  input: { userId: string; permissionLevel?: PermissionLevel },
+) {
+  if (USE_MOCKS) {
+    await latency(250, 450);
+    return { documentId: id, userId: input.userId, permissionStatus: "ACTIVE" as const };
+  }
+  return request<{
+    documentId: string;
+    userId: string;
+    permissionLevel: PermissionLevel;
+    permissionStatus: "ACTIVE";
+  }>(`/documents/${id}/grant-access`, {
+    method: "POST",
+    body: {
+      userId: input.userId,
+      permissionLevel: input.permissionLevel ?? "READ",
+    },
+  });
 }
 
 /**

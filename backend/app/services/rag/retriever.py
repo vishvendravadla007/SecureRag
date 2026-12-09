@@ -44,6 +44,7 @@ ranks stay internal to this module and are never exposed through the API.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import uuid
@@ -380,7 +381,11 @@ class TenantScopedRetriever:
 
         for _ in range(MAX_EXPANSION_ROUNDS):
             candidates = await self._vector_search(
-                vector=vector, tenant_id=tenant_id, fetch=fetch, extra_filter=extra_filter
+                vector=vector,
+                tenant_id=tenant_id,
+                fetch=fetch,
+                extra_filter=extra_filter,
+                exclude_user_id=user_id,
             )
             visible = await self._visible_document_ids(
                 tenant_id=tenant_id, user_id=user_id, role=role, candidates=candidates
@@ -433,7 +438,11 @@ class TenantScopedRetriever:
             {"collection_id": collection_ids} if collection_ids else None
         )
         vector_candidates = await self._vector_search(
-            vector=vector, tenant_id=tenant_id, fetch=fetch, extra_filter=extra_filter
+            vector=vector,
+            tenant_id=tenant_id,
+            fetch=fetch,
+            extra_filter=extra_filter,
+            exclude_user_id=user_id,
         )
         lexical_candidates = await self._lexical_candidates(
             query=query, tenant_id=tenant_id, collection_ids=collection_ids, fetch=fetch
@@ -584,7 +593,14 @@ class TenantScopedRetriever:
         try:
             reranked = await self.reranker.rerank(query=query, chunks=pool, top_k=final_k)
             # bounded by min(top_k, rerank_top_k) even if the provider over-returns
-            return self._constrain_to_pool(pool, reranked)[:final_k]
+            ordered = self._constrain_to_pool(pool, reranked)[:final_k]
+            restricted = getattr(self, "_last_restricted_docs", set())
+            if restricted and len(ordered) > 1:
+                ordered = sorted(
+                    ordered,
+                    key=lambda chunk: chunk.document_id in restricted,
+                )
+            return ordered
         except AppError:
             raise  # SERVICE_NOT_CONFIGURED / VALIDATION keep their status
         except Exception as exc:  # noqa: BLE001 - never leak reranker internals
@@ -635,15 +651,30 @@ class TenantScopedRetriever:
         tenant_id: str,
         fetch: int,
         extra_filter: dict[str, Any] | None,
+        exclude_user_id: str | None = None,
     ) -> list[RetrievedChunk]:
         try:
-            # tenant_id is server-derived here and the store ALWAYS applies it
-            return await self.vector_store.search(
-                vector=vector,
-                tenant_id=tenant_id,
-                top_k=fetch,
-                extra_filter=extra_filter,
-            )
+            # tenant_id is server-derived here and the store ALWAYS applies it.
+            # exclude_user_id adds defense-in-depth Qdrant ACL filtering when
+            # supported by the store implementation.
+            kwargs: dict[str, Any] = {
+                "vector": vector,
+                "tenant_id": tenant_id,
+                "top_k": fetch,
+                "extra_filter": extra_filter,
+            }
+            if exclude_user_id:
+                try:
+                    sig = inspect.signature(self.vector_store.search)
+                    accepts_kwargs = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                    if accepts_kwargs or "exclude_user_id" in sig.parameters:
+                        kwargs["exclude_user_id"] = exclude_user_id
+                except (TypeError, ValueError):
+                    pass
+            return await self.vector_store.search(**kwargs)
         except AppError:
             raise  # SERVICE_NOT_CONFIGURED keeps its 501
         except Exception as exc:  # noqa: BLE001 - never leak vector store internals
@@ -660,33 +691,51 @@ class TenantScopedRetriever:
     ) -> set[str]:
         """Batched CURRENT permission check against the database.
 
-        Uses the existing ``DocumentRepository.visibility_clause`` — the exact
-        rule backing ``DocumentService._can_view`` for non-admins (own
-        documents, explicit user/role grants, org-wide grants). ADMIN+ sees
-        every document in its tenant, mirroring ``_can_view``.
-        One query per round, never one per chunk.
+        PostgreSQL remains the authoritative source of truth. Unconditionally
+        excludes explicitly revoked documents for the caller (fail-closed) even
+        when role or org-wide grants exist, and runs one batched IN query.
         """
-        document_ids: list[uuid.UUID] = []
+        unique_ids: dict[str, uuid.UUID] = {}
         for chunk in candidates:
             if not chunk.document_id:
                 continue
             try:
-                document_ids.append(uuid.UUID(chunk.document_id))
+                parsed = uuid.UUID(str(chunk.document_id))
+                unique_ids[str(parsed)] = parsed
             except ValueError:
                 continue  # malformed payload id — treat as not visible
-        if not document_ids:
+        if not unique_ids:
             return set()
 
-        query = select(Document.id).where(
-            Document.tenant_id == uuid.UUID(tenant_id),
-            Document.id.in_(document_ids),
-        )
-        if not role_at_least(role, Role.ADMIN):
-            query = query.where(
-                DocumentRepository.visibility_clause(uuid.UUID(user_id), role.value)
+        try:
+            user_uuid = uuid.UUID(str(user_id))
+            tenant_uuid = uuid.UUID(str(tenant_id))
+            query = select(Document.id, Document.security_status).where(
+                Document.tenant_id == tenant_uuid,
+                Document.id.in_(list(unique_ids.values())),
+                DocumentRepository.not_revoked_clause(user_uuid),
+                DocumentRepository.not_blocked_by_kbpde_clause(),
             )
-        rows = (await self.db.execute(query)).scalars()
-        return {str(row) for row in rows}
+            if not role_at_least(role, Role.ADMIN):
+                query = query.where(
+                    DocumentRepository.visibility_clause(user_uuid, role.value)
+                )
+            rows = (await self.db.execute(query)).all()
+            self._last_restricted_docs = {
+                str(doc_id)
+                for doc_id, sec_status in rows
+                if sec_status == "RESTRICTED"
+            }
+            return {str(doc_id) for doc_id, _ in rows}
+        except AppError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - fail closed on authz check error
+            logger.exception("Document authorization check failed")
+            raise AppError(
+                "AUTHORIZATION_CHECK_FAILED",
+                "Unable to verify document permissions.",
+                status_code=503,
+            ) from exc
 
 
 __all__ = ["MAX_QUERY_LENGTH", "MAX_TOP_K", "TenantScopedRetriever"]

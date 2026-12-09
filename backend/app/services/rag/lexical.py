@@ -38,7 +38,7 @@ import uuid
 from typing import Any
 
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.document import DocumentChunk
@@ -383,6 +383,38 @@ class SqlLexicalIndex:
         await self._delete_rows(tenant_uuid, document_uuid)
         await self.db.flush()
 
+    async def count_document(self, *, tenant_id: str, document_id: str) -> int:
+        """Return residual lexical/chunk row count for verification probes."""
+        tenant_uuid = uuid.UUID(tenant_id)
+        document_uuid = uuid.UUID(document_id)
+        canonical_count = int(
+            (
+                await self.db.execute(
+                    select(func.count(DocumentChunk.id)).where(
+                        DocumentChunk.tenant_id == tenant_uuid,
+                        DocumentChunk.document_id == document_uuid,
+                    )
+                )
+            ).scalar_one()
+        )
+        fts_count = 0
+        if self._uses_fts5:
+            try:
+                fts_count = int(
+                    (
+                        await self.db.execute(
+                            text(
+                                "SELECT COUNT(*) FROM document_chunks_fts "
+                                "WHERE tenant_id = :tenant_id AND document_id = :document_id"
+                            ),
+                            {"tenant_id": str(tenant_uuid), "document_id": str(document_uuid)},
+                        )
+                    ).scalar_one()
+                )
+            except Exception:
+                fts_count = 0
+        return max(canonical_count, fts_count)
+
     # ------------------------------------------------------------ internals
     async def _delete_rows(self, tenant_uuid: uuid.UUID, document_uuid: uuid.UUID) -> None:
         await self.db.execute(
@@ -451,6 +483,10 @@ class NullLexicalIndex:
     async def delete_document(self, *, tenant_id: str, document_id: str) -> None:
         """No-op: the null index never holds data to remove."""
         return None
+
+    async def count_document(self, *, tenant_id: str, document_id: str) -> int:
+        """No-op: the null index holds zero records."""
+        return 0
 
 
 __all__ = ["NullLexicalIndex", "SqlLexicalIndex"]

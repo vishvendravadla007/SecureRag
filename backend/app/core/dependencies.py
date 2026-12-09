@@ -30,6 +30,7 @@ from app.core.security import ACCESS_TOKEN_TYPE, decode_token
 from app.models import Membership, Tenant, User
 from app.repositories import UserRepository
 from app.services.rag.base import VectorStore
+from app.services.rele_cache import ReleCacheService
 from app.services.storage import Storage
 
 ACCESS_COOKIE = "sr_access_token"
@@ -78,10 +79,20 @@ def get_app_storage(request: Request) -> Storage:
     return request.app.state.storage
 
 
+def get_app_rele_cache(request: Request) -> ReleCacheService:
+    """RELE authorization-checked cache bound to this app instance."""
+    cache = getattr(request.app.state, "rele_cache", None)
+    if cache is None:
+        cache = ReleCacheService(request.app.state.settings)
+        request.app.state.rele_cache = cache
+    return cache
+
+
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
 VectorStoreDep = Annotated[VectorStore, Depends(get_app_vector_store)]
 StorageDep = Annotated[Storage, Depends(get_app_storage)]
+ReleCacheDep = Annotated[ReleCacheService, Depends(get_app_rele_cache)]
 
 
 _bearer_scheme = HTTPBearer(

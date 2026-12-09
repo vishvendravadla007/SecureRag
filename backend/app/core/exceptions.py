@@ -201,7 +201,40 @@ def _json_safe_error_details(exc: RequestValidationError) -> list[dict]:
 
 def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
-    async def _app_error_handler(_: Request, exc: AppError) -> JSONResponse:
+    async def _app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+        if exc.code in {
+            "TENANT_ACCESS_DENIED",
+            "DOCUMENT_NOT_FOUND",
+            "CONVERSATION_NOT_FOUND",
+            "MESSAGE_NOT_FOUND",
+            "COLLECTION_NOT_FOUND",
+        }:
+            from app.services.ctild_service import log_ctild_exception_event
+
+            auth_header = (request.headers.get("authorization") or "").strip()
+            raw_token = (
+                auth_header[7:].strip()
+                if auth_header.lower().startswith("bearer ")
+                else (request.cookies.get("sr_access_token") or "").strip()
+            )
+            tenant_hint = (
+                request.headers.get("x-tenant-id")
+                or request.cookies.get("sr_tenant")
+                or ""
+            ).strip() or None
+            ip_addr = (
+                (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+                or (request.client.host if request.client else None)
+            )
+            await log_ctild_exception_event(
+                session_factory=getattr(request.app.state, "session_factory", None),
+                settings=getattr(request.app.state, "settings", None),
+                error_code=exc.code,
+                path=request.url.path,
+                raw_token=raw_token or None,
+                raw_tenant_hint=tenant_hint,
+                ip_address=ip_addr,
+            )
         return JSONResponse(
             status_code=exc.status_code,
             content=error_payload(exc.code, exc.message, exc.details),

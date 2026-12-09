@@ -8,6 +8,7 @@ import {
   MessageSquare,
   ScrollText,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Users,
   type LucideIcon,
@@ -40,6 +41,7 @@ export const navSections: NavSection[] = [
     items: [
       { label: "Users", href: "/app/users", icon: Users },
       { label: "Roles & Permissions", href: "/app/roles", icon: ShieldCheck },
+      { label: "KB Security", href: "/app/kb-security", icon: ShieldAlert },
       { label: "Audit Logs", href: "/app/audit-logs", icon: ScrollText },
     ],
   },
@@ -71,6 +73,7 @@ const breadcrumbLabels: Record<string, string> = {
   users: "Users",
   roles: "Roles & Permissions",
   "audit-logs": "Audit Logs",
+  "kb-security": "KB Security",
   "api-keys": "API Keys",
   "api-docs": "API Documentation",
   usage: "Usage",
