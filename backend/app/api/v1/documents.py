@@ -129,13 +129,18 @@ async def upload_document(
     settings: AppSettings,
     vector_store: VectorStoreDep,
     storage: StorageDep,
+    rele_cache: ReleCacheDep,
     classification: Annotated[ClassificationLiteral, Form()] = "internal",
 ) -> DocumentOut:
     ip_address, user_agent = client_context(request)
     # bounded read: never buffer more than the configured limit
     content = await file.read(settings.max_upload_bytes + 1)
     return await DocumentService(
-        db, settings=settings, vector_store=vector_store, storage=storage
+        db,
+        settings=settings,
+        vector_store=vector_store,
+        storage=storage,
+        cache=rele_cache,
     ).upload_document(
         tenant=tenant,
         user=user,
@@ -166,11 +171,16 @@ async def upload_document_content(
     settings: AppSettings,
     vector_store: VectorStoreDep,
     storage: StorageDep,
+    rele_cache: ReleCacheDep,
 ) -> DocumentOut:
     ip_address, user_agent = client_context(request)
     content = await file.read(settings.max_upload_bytes + 1)
     return await DocumentService(
-        db, settings=settings, vector_store=vector_store, storage=storage
+        db,
+        settings=settings,
+        vector_store=vector_store,
+        storage=storage,
+        cache=rele_cache,
     ).reingest_document(
         tenant=tenant,
         user=user,
@@ -257,9 +267,10 @@ async def update_document(
     membership: CurrentMembership,
     db: DbSession,
     vector_store: VectorStoreDep,
+    rele_cache: ReleCacheDep,
 ) -> DocumentOut:
     ip_address, user_agent = client_context(request)
-    return await DocumentService(db, vector_store=vector_store).update_document(
+    return await DocumentService(db, vector_store=vector_store, cache=rele_cache).update_document(
         tenant=tenant,
         user=user,
         role=membership.role,
@@ -338,9 +349,10 @@ async def update_document_permissions(
     user: CurrentUser,
     membership: CurrentMembership,
     db: DbSession,
+    rele_cache: ReleCacheDep,
 ) -> DocumentPermissionsOut:
     ip_address, user_agent = client_context(request)
-    return await DocumentService(db).update_permissions(
+    return await DocumentService(db, cache=rele_cache).update_permissions(
         tenant=tenant,
         user=user,
         role=membership.role,

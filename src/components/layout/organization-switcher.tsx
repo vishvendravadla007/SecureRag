@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Building2, Check, ChevronsUpDown, Plus, ShieldCheck } from "lucide-react";
 import {
   DropdownMenu,
@@ -32,6 +33,7 @@ function initialsBadge(name: string) {
 
 export function OrganizationSwitcher({ collapsed = false }: { collapsed?: boolean }) {
   const [open, setOpen] = useState(false);
+  const queryClient = useQueryClient();
   const organizations = useAuthStore((state) => state.organizations);
   const activeId = useUIStore((state) => state.activeOrganizationId);
   const setActiveOrganization = useUIStore((state) => state.setActiveOrganization);
@@ -44,6 +46,7 @@ export function OrganizationSwitcher({ collapsed = false }: { collapsed?: boolea
       setOpen(false);
       return;
     }
+    queryClient.clear();
     setActiveOrganization(id);
     setOpen(false);
     // Reload so /auth/me and every tenant-scoped query use the new organization.

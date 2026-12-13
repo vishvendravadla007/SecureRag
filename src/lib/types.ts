@@ -266,6 +266,13 @@ export interface ChatMessage {
   latencyMs?: number;
   tokenCount?: number;
   feedback?: "up" | "down" | null;
+  provisional?: boolean;
+  verified?: boolean;
+  cached?: boolean;
+  cancelled?: boolean;
+  error?: string;
+  errorCode?: string;
+  errorRetryable?: boolean;
   revalidationRequired?: boolean;
   hasConflictingEvidence?: boolean;
   revokedCitationCount?: number;

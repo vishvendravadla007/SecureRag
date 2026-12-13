@@ -5,6 +5,7 @@ from __future__ import annotations
 from uuid import UUID
 
 from fastapi import APIRouter, Request, Response, status
+from fastapi.responses import StreamingResponse
 
 from app.core.dependencies import (
     AppSettings,
@@ -12,6 +13,7 @@ from app.core.dependencies import (
     CurrentTenant,
     CurrentUser,
     DbSession,
+    LLMHttpClientDep,
     ReleCacheDep,
     VectorStoreDep,
     client_context,
@@ -114,6 +116,7 @@ async def persist_message(
     settings: AppSettings,
     vector_store: VectorStoreDep,
     rele_cache: ReleCacheDep,
+    llm_http_client: LLMHttpClientDep,
 ) -> ChatMessageOut:
     """Question flow (``role="user"``): retrieve authorized chunks, generate a
     grounded answer through the configured provider, attach citations built
@@ -130,7 +133,11 @@ async def persist_message(
         await request.app.state.rate_limiter.check(str(user.id), scope="search")
     ip_address, user_agent = client_context(request)
     return await ChatService(
-        db, settings=settings, vector_store=vector_store, cache=rele_cache
+        db,
+        settings=settings,
+        vector_store=vector_store,
+        cache=rele_cache,
+        http_client_manager=llm_http_client,
     ).persist_message(
         tenant=tenant,
         user=user,
@@ -139,6 +146,59 @@ async def persist_message(
         ip_address=ip_address,
         user_agent=user_agent,
         role=membership.role,
+    )
+
+
+@chat_router.post(
+    "/conversations/{conversation_id}/messages/stream",
+    summary="Stream an AI answer via SSE after full retrieval authorization",
+)
+async def stream_message(
+    conversation_id: UUID,
+    payload: MessageCreateIn,
+    request: Request,
+    tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
+    db: DbSession,
+    settings: AppSettings,
+    vector_store: VectorStoreDep,
+    rele_cache: ReleCacheDep,
+    llm_http_client: LLMHttpClientDep,
+) -> StreamingResponse:
+    """SSE streaming chat flow with pre-stream auth/retrieval and CLEVE/RELE verification."""
+    await request.app.state.rate_limiter.check(str(user.id), scope="search")
+    ip_address, user_agent = client_context(request)
+    svc = ChatService(
+        db,
+        settings=settings,
+        vector_store=vector_store,
+        cache=rele_cache,
+        http_client_manager=llm_http_client,
+    )
+    prepared = await svc.prepare_stream(
+        tenant=tenant,
+        user=user,
+        conversation_id=conversation_id,
+        question=payload.content,
+        role=membership.role,
+    )
+    return StreamingResponse(
+        svc.stream_message_events(
+            tenant=tenant,
+            user=user,
+            prepared=prepared,
+            question=payload.content,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            is_disconnected=request.is_disconnected,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

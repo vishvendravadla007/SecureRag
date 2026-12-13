@@ -16,7 +16,7 @@ interface MessageInputProps {
   disabled?: boolean;
 }
 
-export function MessageInput({
+export const MessageInput = React.memo(function MessageInput({
   value,
   onChange,
   onSubmit,
@@ -43,9 +43,14 @@ export function MessageInput({
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
+          if (event.key === "Escape" && generating) {
+            event.preventDefault();
+            onStop();
+            return;
+          }
           if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
-            if (!generating && value.trim()) onSubmit();
+            if (!disabled && !generating && value.trim()) onSubmit();
           }
         }}
         placeholder="Ask your organization's knowledge base…"
@@ -99,4 +104,4 @@ export function MessageInput({
       </div>
     </div>
   );
-}
+});

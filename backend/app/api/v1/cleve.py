@@ -8,7 +8,9 @@ from fastapi import APIRouter, Depends, Query
 
 from app.core.dependencies import (
     AppSettings,
+    CurrentMembership,
     CurrentTenant,
+    CurrentUser,
     DbSession,
     require_permission,
 )
@@ -26,10 +28,15 @@ cleve_router = APIRouter(prefix="/security/claims", tags=["CLEVE"])
 )
 async def get_cleve_overview(
     tenant: CurrentTenant,
+    user: CurrentUser,
+    membership: CurrentMembership,
     db: DbSession,
     settings: AppSettings,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> CleveOverviewOut:
     return await CleveService(db, settings=settings).overview(
-        tenant_id=tenant.id, limit=limit
+        tenant_id=tenant.id,
+        user_id=user.id,
+        role=membership.role,
+        limit=limit,
     )

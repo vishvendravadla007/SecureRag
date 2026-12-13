@@ -137,13 +137,10 @@ export interface RequestOptions {
   tenantHint?: boolean;
 }
 
-/**
- * Thin fetch wrapper. The browser sends the ambient session cookie and, when
- * available, the in-memory access token. The frontend never transmits tenant
- * or role information of its own accord beyond a membership-validated hint;
- * the backend derives the effective tenant from the authenticated principal.
- */
-export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+async function authorizedFetch(
+  path: string,
+  options: RequestOptions = {},
+): Promise<Response> {
   const { method = "GET", body, signal, headers = {}, tenantHint = true } = options;
 
   const send = (withBearer: boolean) =>
@@ -185,11 +182,37 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     throw new ApiError(messageFromDetails(details, response.status), response.status, details);
   }
 
+  return response;
+}
+
+/**
+ * Thin fetch wrapper. The browser sends the ambient session cookie and, when
+ * available, the in-memory access token. The frontend never transmits tenant
+ * or role information of its own accord beyond a membership-validated hint;
+ * the backend derives the effective tenant from the authenticated principal.
+ */
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const response = await authorizedFetch(path, options);
+
   if (response.status === 204) {
     return undefined as T;
   }
 
   return (await response.json()) as T;
+}
+
+/** Open an authenticated Server-Sent Events stream with full 401 refresh support. */
+export async function streamRequest(
+  path: string,
+  options: RequestOptions = {},
+): Promise<Response> {
+  return authorizedFetch(path, {
+    ...options,
+    headers: {
+      Accept: "text/event-stream",
+      ...(options.headers ?? {}),
+    },
+  });
 }
 
 export interface UploadRequestOptions {

@@ -28,6 +28,7 @@ from app.core.logging import configure_logging
 from app.db.database import create_engine_and_factory
 from app.middleware.request_context import RequestContextMiddleware
 from app.services.rag import build_vector_store
+from app.services.rag.llm import LLMHttpClientManager
 from app.services.rate_limit import LoginRateLimiter
 from app.services.rele_cache import ReleCacheService
 from app.services.rele_worker import run_outbox_worker_loop
@@ -115,6 +116,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 worker_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker_task
+            llm_client = getattr(application.state, "llm_http_client", None)
+            if llm_client is not None:
+                await llm_client.aclose()
+            rele_cache = getattr(application.state, "rele_cache", None)
+            if rele_cache is not None and hasattr(rele_cache, "aclose"):
+                await rele_cache.aclose()
 
     app = FastAPI(
         title=settings.project_name,
@@ -131,6 +138,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.session_factory = session_factory
     app.state.rate_limiter = LoginRateLimiter(settings)
     app.state.rele_cache = ReleCacheService(settings)
+    app.state.llm_http_client = LLMHttpClientManager(
+        read_timeout_seconds=settings.llm_timeout_seconds
+    )
     # one vector store per app instance (per-tenant isolation is enforced in
     # the store itself, never by client input) — never raises at startup
     app.state.vector_store = build_vector_store(settings)

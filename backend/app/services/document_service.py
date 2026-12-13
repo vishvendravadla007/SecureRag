@@ -644,6 +644,12 @@ class DocumentService:
             metadata={"chunks": result.chunk_count, "pages": result.page_count},
         )
         await self.db.commit()
+        if self.cache is not None:
+            await self.cache.invalidate_document(
+                tenant_id=str(tenant.id),
+                document_id=str(document.id),
+            )
+            await self.cache.invalidate_tenant(tenant_id=str(tenant.id))
 
     async def _access_scope(self, document: Document) -> str:
         """Payload metadata for retrieval-time authorization (advisory)."""
@@ -765,6 +771,12 @@ class DocumentService:
             metadata=changed,
         )
         await self.db.commit()
+        if self.cache is not None:
+            await self.cache.invalidate_document(
+                tenant_id=str(document.tenant_id),
+                document_id=str(document.id),
+            )
+            await self.cache.invalidate_tenant(tenant_id=str(document.tenant_id))
         return self._serialize(document, owner, collection)
 
     async def delete_document(
@@ -901,6 +913,12 @@ class DocumentService:
             metadata={"scope": payload.scope, "targets": str(len(targets))},
         )
         await self.db.commit()
+        if self.cache is not None:
+            await self.cache.invalidate_document(
+                tenant_id=str(document.tenant_id),
+                document_id=str(document.id),
+            )
+            await self.cache.invalidate_tenant(tenant_id=str(document.tenant_id))
         return DocumentPermissionsOut(id=str(document.id), scope=payload.scope, targets=targets)
 
     async def document_pages(

@@ -1,5 +1,6 @@
 "use client";
 
+import * as React from "react";
 import { Plus, Trash2, MessagesSquare } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -14,7 +15,7 @@ interface ConversationListProps {
   onDelete: (id: string) => void;
 }
 
-export function ConversationList({
+export const ConversationList = React.memo(function ConversationList({
   conversations,
   activeId,
   onSelect,
@@ -87,4 +88,4 @@ export function ConversationList({
       </ScrollArea>
     </div>
   );
-}
+});

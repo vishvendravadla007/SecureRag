@@ -82,6 +82,7 @@ import {
   reviewKbDocument,
 } from "@/lib/api/kbpde";
 import type { AdminReviewAction, TimeRange } from "@/lib/types";
+import { useAuthStore, useUIStore } from "@/stores/ui";
 
 export const queryKeys = {
   documents: (filters: DocumentFilters) => ["documents", filters] as const,
@@ -176,13 +177,20 @@ export function useUsers() {
 }
 
 export function useConversations() {
-  return useQuery({ queryKey: queryKeys.conversations, queryFn: getConversations });
+  const orgId = useUIStore((state) => state.activeOrganizationId);
+  const userId = useAuthStore((state) => state.user?.id ?? "");
+  return useQuery({
+    queryKey: [...queryKeys.conversations, orgId, userId] as const,
+    queryFn: getConversations,
+  });
 }
 
 export function useConversation(id: string) {
+  const orgId = useUIStore((state) => state.activeOrganizationId);
+  const userId = useAuthStore((state) => state.user?.id ?? "");
   return useQuery({
-    queryKey: queryKeys.conversation(id),
-    queryFn: () => getConversation(id),
+    queryKey: [...queryKeys.conversation(id), orgId, userId] as const,
+    queryFn: ({ signal }) => getConversation(id, signal),
     enabled: Boolean(id),
   });
 }
@@ -421,8 +429,10 @@ export function useGrantDocumentAccess() {
 }
 
 export function useMessageLineage(messageId: string, enabled = false) {
+  const orgId = useUIStore((state) => state.activeOrganizationId);
+  const userId = useAuthStore((state) => state.user?.id ?? "");
   return useQuery({
-    queryKey: queryKeys.messageLineage(messageId),
+    queryKey: [...queryKeys.messageLineage(messageId), orgId, userId] as const,
     queryFn: () => getMessageLineage(messageId),
     enabled: Boolean(messageId) && enabled,
   });

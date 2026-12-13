@@ -21,37 +21,60 @@ import { copyToClipboard } from "@/lib/clipboard";
 import { Markdown } from "@/components/chat/markdown";
 import { CitationChip, CitationSource } from "@/components/chat/citation";
 import { useMessageLineage, useVerifyMessageClaims } from "@/lib/queries";
-import type { ChatMessage, Citation } from "@/lib/types";
+import type { ChatMessage, Citation, CleveMessageVerifyResponse } from "@/lib/types";
 
 interface MessageProps {
   message: ChatMessage;
   streaming?: boolean;
+  stageLabel?: string;
+  actionsDisabled?: boolean;
   activeCitation?: number | null;
   onCitationClick: (citation: Citation) => void;
   onFeedback?: (id: string, feedback: "up" | "down") => void;
   onRegenerate?: (id: string) => void;
+  onRetry?: (id: string) => void;
   onRevalidate?: (id: string) => void;
+  onClaimsVerified?: (res: CleveMessageVerifyResponse) => void;
   revalidating?: boolean;
   suggestedFollowUps?: string[];
   onFollowUp?: (question: string) => void;
 }
 
-export function Message({
+export const Message = React.memo(function Message({
   message,
   streaming,
+  stageLabel,
+  actionsDisabled,
   activeCitation,
   onCitationClick,
   onFeedback,
   onRegenerate,
+  onRetry,
   onRevalidate,
+  onClaimsVerified,
   revalidating,
   suggestedFollowUps,
   onFollowUp,
 }: MessageProps) {
   const [copied, setCopied] = React.useState(false);
   const [showLineage, setShowLineage] = React.useState(false);
-  const lineageQuery = useMessageLineage(message.id, showLineage && !streaming);
+  const lineageQuery = useMessageLineage(message.id, showLineage && !streaming && !message.error);
   const verifyClaimsMutation = useVerifyMessageClaims();
+  const citations = React.useMemo(() => message.citations ?? [], [message.citations]);
+
+  const citationRenderer = React.useCallback(
+    (index: number) => (
+      <CitationChip
+        index={index}
+        active={activeCitation === index}
+        onClick={() => {
+          const citation = citations.find((item) => item.index === index);
+          if (citation) onCitationClick(citation);
+        }}
+      />
+    ),
+    [activeCitation, citations, onCitationClick],
+  );
 
   const copy = async () => {
     const ok = await copyToClipboard(message.content);
@@ -97,8 +120,6 @@ export function Message({
     );
   }
 
-  const citations = message.citations ?? [];
-
   return (
     <div className="flex gap-3 animate-fade-in">
       <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
@@ -112,6 +133,31 @@ export function Message({
             <span className="rounded border px-1.5 py-0.5 font-mono text-[10px]">
               {message.model}
             </span>
+          ) : null}
+          {streaming ? (
+            <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
+              {message.verified && message.content ? "Streaming verified" : "Verifying before display"}
+            </Badge>
+          ) : message.error ? (
+            <Badge variant="destructive" className="h-4 px-1.5 text-[10px] font-normal">
+              Blocked / Error
+            </Badge>
+          ) : message.cancelled ? (
+            <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
+              Stopped
+            </Badge>
+          ) : message.cached ? (
+            <Badge variant="outline" className="h-4 px-1.5 text-[10px] font-normal">
+              Verified (cached)
+            </Badge>
+          ) : message.revalidationRequired ? (
+            <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
+              Revalidation required
+            </Badge>
+          ) : message.verified ? (
+            <Badge variant="outline" className="h-4 px-1.5 text-[10px] font-normal">
+              Verified
+            </Badge>
           ) : null}
           {message.latencyMs ? <span>{message.latencyMs} ms</span> : null}
           <span>{formatTime(message.createdAt)}</span>
@@ -157,32 +203,56 @@ export function Message({
           </div>
         ) : null}
 
-        <Markdown
-          content={message.content}
-          className="text-foreground"
-          citationRenderer={(index) => (
-            <CitationChip
-              index={index}
-              active={activeCitation === index}
-              onClick={() => {
-                const citation = citations.find((item) => item.index === index);
-                if (citation) onCitationClick(citation);
-              }}
-            />
-          )}
-        />
-        {streaming ? (
+        {streaming && !message.content ? (
+          <div className="py-1">
+            <StreamingIndicator label={stageLabel} />
+          </div>
+        ) : (
+          <Markdown
+            content={message.content}
+            className="text-foreground"
+            citationRenderer={citationRenderer}
+          />
+        )}
+        {streaming && message.content ? (
           <span
             className="inline-block h-4 w-2 translate-y-0.5 animate-caret-blink bg-primary"
             aria-hidden="true"
           />
         ) : null}
 
-        {citations.length > 0 ? (
+        {message.error ? (
+          <div
+            role="alert"
+            className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-foreground"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" />
+              <span>{message.error}</span>
+            </div>
+            {onRetry && message.errorRetryable !== false ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1.5 text-xs"
+                disabled={actionsDisabled}
+                onClick={() => onRetry(message.id)}
+              >
+                <RefreshCw className="h-3 w-3" />
+                Retry
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {citations.length > 0 && !streaming && !message.error ? (
           <div className="mt-4 rounded-xl border bg-muted/30 p-3">
             <p className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               <span className="h-px flex-1 bg-border" />
-              Sources
+              {message.revalidationRequired || (message.revokedCitationCount ?? 0) > 0
+                ? "Authorized Sources (Revalidation Notice)"
+                : "Verified Sources"}
               <span className="h-px flex-1 bg-border" />
             </p>
             <div className="space-y-2">
@@ -202,7 +272,7 @@ export function Message({
           </div>
         ) : null}
 
-        {!streaming ? (
+        {!streaming && !message.error ? (
           <div className="mt-2.5 flex flex-wrap items-center gap-1">
             <ActionButton
               label={copied ? "Copied" : "Copy answer"}
@@ -210,9 +280,22 @@ export function Message({
             >
               {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
             </ActionButton>
-            <ActionButton label="Regenerate" onClick={() => onRegenerate?.(message.id)}>
+            <ActionButton
+              label="Regenerate"
+              disabled={actionsDisabled}
+              onClick={() => onRegenerate?.(message.id)}
+            >
               <RefreshCw className="h-3.5 w-3.5" />
             </ActionButton>
+            {message.cancelled && onRetry ? (
+              <ActionButton
+                label="Retry"
+                disabled={actionsDisabled}
+                onClick={() => onRetry(message.id)}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </ActionButton>
+            ) : null}
             <ActionButton
               label="Helpful"
               active={message.feedback === "up"}
@@ -267,7 +350,11 @@ export function Message({
                   variant="outline"
                   className="h-6 px-2 text-[11px]"
                   disabled={verifyClaimsMutation.isPending}
-                  onClick={() => verifyClaimsMutation.mutate(message.id)}
+                  onClick={() =>
+                    verifyClaimsMutation.mutate(message.id, {
+                      onSuccess: (data) => onClaimsVerified?.(data),
+                    })
+                  }
                 >
                   {verifyClaimsMutation.isPending ? "Verifying…" : "Verify Claims"}
                 </Button>
@@ -310,10 +397,20 @@ export function Message({
                               >
                                 RELE: {claim.verificationStatus}
                               </Badge>
+                              {claim.evidenceTrustStatus &&
+                              claim.evidenceTrustStatus !== "VERIFIED" ? (
+                                <Badge variant="secondary" className="text-[10px]">
+                                  {claim.evidenceTrustStatus}
+                                </Badge>
+                              ) : null}
                             </div>
                           </div>
                           <p className="text-foreground">
-                            {claim.validatedText || claim.revalidatedText || claim.claimText}
+                            {claim.verificationStatus === "REVOKED_EVIDENCE" ||
+                            claim.verificationStatus === "REVALIDATION_REQUIRED" ||
+                            claim.verificationStatus === "UNSUPPORTED"
+                              ? claim.revalidatedText || claim.claimText
+                              : (claim.validatedText ?? (claim.revalidatedText || claim.claimText))}
                           </p>
                           {claim.verificationExplanation ? (
                             <p className="mt-1 text-[11px] text-muted-foreground">
@@ -359,8 +456,9 @@ export function Message({
               <button
                 key={question}
                 type="button"
+                disabled={actionsDisabled}
                 onClick={() => onFollowUp?.(question)}
-                className="rounded-full border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground"
+                className="rounded-full border bg-card px-3 py-1.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {question}
               </button>
@@ -370,23 +468,26 @@ export function Message({
       </div>
     </div>
   );
-}
+});
 
 function ActionButton({
   label,
   onClick,
   active,
+  disabled,
   children,
 }: {
   label: string;
   onClick: () => void;
   active?: boolean;
+  disabled?: boolean;
   children: React.ReactNode;
 }) {
   return (
     <Button
       variant="ghost"
       size="sm"
+      disabled={disabled}
       onClick={onClick}
       aria-label={label}
       className={cn(
@@ -400,7 +501,7 @@ function ActionButton({
   );
 }
 
-export function StreamingIndicator() {
+export function StreamingIndicator({ label }: { label?: string }) {
   return (
     <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
       <span className="flex gap-1">
@@ -408,7 +509,7 @@ export function StreamingIndicator() {
         <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-primary [animation-delay:-0.1s]" />
         <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-primary" />
       </span>
-      Retrieving passages…
+      {label || "Retrieving passages…"}
     </span>
   );
 }

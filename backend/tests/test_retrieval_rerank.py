@@ -26,9 +26,11 @@ TEST_JWT = "test-secret-key-not-for-production"
 async def app(tmp_path):
     application = create_app(
         Settings(
+            _env_file=None,
             app_env="test",
             jwt_secret_key=TEST_JWT,
             database_url="sqlite+aiosqlite:///:memory:",
+            redis_url="",
             qdrant_url=":memory:",
             storage_dir=str(tmp_path / "uploads"),
         )

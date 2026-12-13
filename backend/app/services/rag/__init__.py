@@ -8,6 +8,8 @@ free of import cycles with ``app.services.ingestion``.
 
 from __future__ import annotations
 
+import inspect
+
 from app.core.config import Settings
 from app.core.exceptions import ServiceNotConfiguredError
 from app.services.rag.base import (
@@ -112,6 +114,7 @@ def get_retriever(
         rerank_max_candidates=settings.reranker_max_candidates,
         lexical_index=get_lexical_index(settings, db=db),
         retrieval_mode=settings.retrieval_mode,
+        retrieval_timeout_seconds=settings.qdrant_timeout_seconds,
     )
 
 
@@ -165,7 +168,7 @@ def get_lexical_index(settings: Settings, db=None) -> LexicalIndex:
     return SqlLexicalIndex(db)
 
 
-def get_llm_provider(settings: Settings) -> LLMProvider:
+def get_llm_provider(settings: Settings, *, http_client_manager=None) -> LLMProvider:
     """Build the configured answer provider.
 
     Importing the provider module self-registers it in ``_LLM_PROVIDERS``.
@@ -183,6 +186,13 @@ def get_llm_provider(settings: Settings) -> LLMProvider:
             "SERVICE_NOT_CONFIGURED",
             f"LLM provider '{settings.llm_provider}' has no implementation yet.",
         )
+    if http_client_manager is not None:
+        try:
+            sig = inspect.signature(provider)
+            if "client_manager" in sig.parameters:
+                return provider(settings, client_manager=http_client_manager)  # type: ignore[call-arg]
+        except (TypeError, ValueError):
+            pass
     return provider(settings)  # type: ignore[call-arg]
 
 

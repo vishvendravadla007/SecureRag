@@ -18,6 +18,7 @@ from app.repositories import UserRepository
 from app.schemas.user import InviteUserIn, InviteUserOut, UpdateUserIn, UserOut
 from app.services.audit_service import AuditService
 from app.services.auth_service import deliver_invite_email
+from app.services.rele_cache import ReleCacheService
 
 
 def serialize_user(user: User, membership: Membership) -> UserOut:
@@ -34,10 +35,11 @@ def serialize_user(user: User, membership: Membership) -> UserOut:
 
 
 class UserService:
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: AsyncSession, *, cache: ReleCacheService | None = None) -> None:
         self.db = db
         self.repository = UserRepository(db)
         self.audit = AuditService(db)
+        self.cache = cache
 
     # ----------------------------------------------------------------- reads
     async def list_users(self, *, tenant: Tenant) -> list[UserOut]:
@@ -189,6 +191,8 @@ class UserService:
             metadata=metadata,
         )
         await self.db.commit()
+        if self.cache is not None:
+            await self.cache.invalidate_user(tenant_id=str(tenant.id), user_id=str(user.id))
         return serialize_user(user, membership)
 
     async def remove_user(
@@ -238,6 +242,8 @@ class UserService:
             metadata={"role": membership.role.value},
         )
         await self.db.commit()
+        if self.cache is not None:
+            await self.cache.invalidate_user(tenant_id=str(tenant.id), user_id=str(user.id))
 
     # --------------------------------------------------------------- helpers
     async def _ensure_not_last_owner(self, tenant_id: uuid.UUID, user_id: uuid.UUID) -> None:

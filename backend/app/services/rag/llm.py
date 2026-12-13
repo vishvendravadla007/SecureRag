@@ -25,8 +25,10 @@ Safety properties:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -35,7 +37,7 @@ import httpx
 from app.core.config import DEFAULT_LLM_BASE_URL, Settings
 from app.core.exceptions import AppError, ServiceNotConfiguredError
 from app.services.rag import _LLM_PROVIDERS
-from app.services.rag.base import GenerationResult, RetrievedChunk
+from app.services.rag.base import GenerationResult, LLMStreamChunk, RetrievedChunk
 
 PROVIDER_NAME = "openai"
 GROQ_PROVIDER_NAME = "groq"
@@ -45,9 +47,89 @@ DEFAULT_MAX_TOKENS = 1024
 MAX_MODEL_LENGTH = 80
 DEFAULT_RETRY_ATTEMPTS = 2
 DEFAULT_RETRY_DELAY = 0.25
+DEFAULT_POOL_MAX_CONNECTIONS = 100
+DEFAULT_POOL_MAX_KEEPALIVE = 20
+DEFAULT_POOL_KEEPALIVE_EXPIRY = 30.0
+DEFAULT_CONNECT_TIMEOUT = 5.0
+DEFAULT_WRITE_TIMEOUT = 10.0
+DEFAULT_POOL_TIMEOUT = 5.0
 _RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 
 logger = logging.getLogger("securerag.llm")
+
+
+def _build_timeout(read_seconds: float) -> httpx.Timeout:
+    safe_read = max(1.0, float(read_seconds))
+    return httpx.Timeout(
+        connect=min(DEFAULT_CONNECT_TIMEOUT, safe_read),
+        read=safe_read,
+        write=min(DEFAULT_WRITE_TIMEOUT, safe_read),
+        pool=min(DEFAULT_POOL_TIMEOUT, safe_read),
+    )
+
+
+def _build_limits() -> httpx.Limits:
+    return httpx.Limits(
+        max_connections=DEFAULT_POOL_MAX_CONNECTIONS,
+        max_keepalive_connections=DEFAULT_POOL_MAX_KEEPALIVE,
+        keepalive_expiry=DEFAULT_POOL_KEEPALIVE_EXPIRY,
+    )
+
+
+class LLMHttpClientManager:
+    """App-scoped persistent HTTP client manager bound safely per event loop.
+
+    Never shares a single ``httpx.AsyncClient`` instance across different
+    event loops (important under Pytest multi-loop fixtures and multi-worker
+    lifecycles) while reusing TCP + TLS keep-alive connections across requests
+    on the same loop.
+    """
+
+    def __init__(
+        self,
+        *,
+        read_timeout_seconds: float = 30.0,
+        transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
+        limits: httpx.Limits | None = None,
+    ) -> None:
+        self._timeout = _build_timeout(read_timeout_seconds)
+        self._transport = transport
+        self._limits = limits or _build_limits()
+        self._clients: dict[tuple[int, bool, float], httpx.AsyncClient] = {}
+
+    def get_client(
+        self, *, trust_env: bool = True, read_timeout_seconds: float | None = None
+    ) -> httpx.AsyncClient:
+        loop_id = id(asyncio.get_running_loop())
+        timeout = (
+            _build_timeout(read_timeout_seconds)
+            if read_timeout_seconds is not None
+            else self._timeout
+        )
+        key = (loop_id, trust_env, float(timeout.read or 30.0))
+        client = self._clients.get(key)
+        if client is None or client.is_closed:
+            kwargs: dict[str, Any] = {
+                "timeout": timeout,
+                "limits": self._limits,
+                "trust_env": trust_env,
+            }
+            if self._transport is not None:
+                kwargs["transport"] = self._transport
+            client = httpx.AsyncClient(**kwargs)
+            self._clients[key] = client
+        return client
+
+    async def aclose(self) -> None:
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            if not client.is_closed:
+                await client.aclose()
+
+    @property
+    def active_client_count(self) -> int:
+        return sum(1 for c in self._clients.values() if not c.is_closed)
 
 
 class OpenAIChatProvider:
@@ -58,6 +140,7 @@ class OpenAIChatProvider:
         settings: Settings,
         *,
         transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
+        client_manager: LLMHttpClientManager | None = None,
         retry_attempts: int = DEFAULT_RETRY_ATTEMPTS,
         retry_delay: float = DEFAULT_RETRY_DELAY,
     ) -> None:
@@ -86,26 +169,42 @@ class OpenAIChatProvider:
                 "LLM_API_KEY is not set. Set LLM_API_KEY, or point LLM_BASE_URL at an "
                 "OpenAI-compatible server that does not require a key.",
             )
-        self.timeout = httpx.Timeout(settings.llm_timeout_seconds)
+        self._read_timeout = float(settings.llm_timeout_seconds)
+        self.timeout = _build_timeout(self._read_timeout)
         self._transport = transport
+        host = (urlsplit(self.base_url).hostname or "").lower()
+        self._trust_env = host not in {"localhost", "127.0.0.1", "::1"}
+        self._shared_manager = client_manager if transport is None else None
+        self._own_manager: LLMHttpClientManager | None = None
         self._retry_attempts = max(1, int(retry_attempts))
         self._retry_delay = max(0.0, float(retry_delay))
 
-    async def generate(
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._shared_manager is not None:
+            return self._shared_manager.get_client(
+                trust_env=self._trust_env, read_timeout_seconds=self._read_timeout
+            )
+        if self._own_manager is None:
+            self._own_manager = LLMHttpClientManager(
+                read_timeout_seconds=self._read_timeout, transport=self._transport
+            )
+        return self._own_manager.get_client(
+            trust_env=self._trust_env, read_timeout_seconds=self._read_timeout
+        )
+
+    async def aclose(self) -> None:
+        if self._own_manager is not None:
+            await self._own_manager.aclose()
+
+    def _build_body(
         self,
         *,
         system: str,
         prompt: str,
         context: list[RetrievedChunk],
-        max_tokens: int = DEFAULT_MAX_TOKENS,
-    ) -> GenerationResult:
-        """Call the chat-completions endpoint and return the answer text.
-
-        ``context`` is rendered as numbered passages in list order — the same
-        order callers use to map ``[n]`` markers back to chunks. The context
-        must already be bounded by the caller; passages are never dropped or
-        reordered here, otherwise citation indices could drift.
-        """
+        max_tokens: int,
+        stream: bool = False,
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": self.model,
             "messages": [
@@ -115,70 +214,71 @@ class OpenAIChatProvider:
             "temperature": TEMPERATURE,
             "max_tokens": max_tokens,
         }
-        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        if stream:
+            body["stream"] = True
+        return body
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+
+    async def generate(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        context: list[RetrievedChunk],
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+    ) -> GenerationResult:
+        """Call the chat-completions endpoint using the pooled HTTP client."""
+        body = self._build_body(
+            system=system, prompt=prompt, context=context, max_tokens=max_tokens
+        )
+        headers = self._auth_headers()
+        client = self._get_http_client()
 
         started = time.monotonic()
         response: httpx.Response | None = None
-        host = (urlsplit(self.base_url).hostname or "").lower()
-        use_env_proxy = host not in {"localhost", "127.0.0.1", "::1"}
-        async with httpx.AsyncClient(
-            timeout=self.timeout,
-            transport=self._transport,
-            trust_env=use_env_proxy,
-        ) as client:
-            for attempt in range(1, self._retry_attempts + 1):
-                try:
-                    response = await client.post(
-                        f"{self.base_url}/chat/completions", json=body, headers=headers
-                    )
-                except httpx.TimeoutException as exc:
-                    if attempt < self._retry_attempts:
-                        await asyncio.sleep(self._retry_delay)
-                        continue
-                    logger.warning(
-                        "LLM provider timed out after %.1fs", self.timeout.read or 0.0
-                    )
-                    raise AppError(
-                        "SERVICE_UNAVAILABLE",
-                        "The answer provider timed out. Please try again.",
-                    ) from exc
-                except httpx.HTTPError as exc:
-                    if attempt < self._retry_attempts and isinstance(
-                        exc, (httpx.ConnectError, httpx.RemoteProtocolError)
-                    ):
-                        await asyncio.sleep(self._retry_delay)
-                        continue
-                    # exception type only — never the request (it carries the key)
-                    logger.warning("LLM provider request failed: %s", type(exc).__name__)
-                    raise AppError(
-                        "SERVICE_UNAVAILABLE",
-                        "The answer provider could not be reached. Please try again.",
-                    ) from exc
-
-                if (
-                    response.status_code in _RETRYABLE_STATUS_CODES
-                    and attempt < self._retry_attempts
-                ):
-                    await asyncio.sleep(self._retry_delay_for(response))
+        for attempt in range(1, self._retry_attempts + 1):
+            try:
+                response = await client.post(
+                    f"{self.base_url}/chat/completions", json=body, headers=headers
+                )
+            except httpx.TimeoutException as exc:
+                if attempt < self._retry_attempts:
+                    await asyncio.sleep(self._retry_delay)
                     continue
-                break
+                logger.warning(
+                    "LLM provider timed out after %.1fs", self.timeout.read or 0.0
+                )
+                raise AppError(
+                    "SERVICE_UNAVAILABLE",
+                    "The answer provider timed out. Please try again.",
+                ) from exc
+            except httpx.HTTPError as exc:
+                if attempt < self._retry_attempts and isinstance(
+                    exc, (httpx.ConnectError, httpx.RemoteProtocolError)
+                ):
+                    await asyncio.sleep(self._retry_delay)
+                    continue
+                # exception type only — never the request (it carries the key)
+                logger.warning("LLM provider request failed: %s", type(exc).__name__)
+                raise AppError(
+                    "SERVICE_UNAVAILABLE",
+                    "The answer provider could not be reached. Please try again.",
+                ) from exc
+
+            if (
+                response.status_code in _RETRYABLE_STATUS_CODES
+                and attempt < self._retry_attempts
+            ):
+                await asyncio.sleep(self._retry_delay_for(response))
+                continue
+            break
 
         assert response is not None
         latency_ms = int((time.monotonic() - started) * 1000)
 
-        if response.status_code == 429:
-            logger.warning("LLM provider rate limited request (HTTP 429)")
-            raise AppError(
-                "TOO_MANY_REQUESTS",
-                "The answer provider is temporarily rate-limited. Please try again shortly.",
-            )
-        if response.status_code >= 400:
-            # status code only — upstream bodies are never surfaced or logged
-            logger.warning("LLM provider returned HTTP %d", response.status_code)
-            raise AppError(
-                "SERVICE_UNAVAILABLE",
-                f"The answer provider returned an error (HTTP {response.status_code}).",
-            )
+        self._raise_for_status(response.status_code)
 
         try:
             payload = response.json()
@@ -204,6 +304,176 @@ class OpenAIChatProvider:
             latency_ms=latency_ms,
             token_count=_token_count(payload, content),
         )
+
+    async def stream(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        context: list[RetrievedChunk],
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+    ) -> AsyncIterator[LLMStreamChunk]:
+        """Stream Groq/OpenAI SSE deltas incrementally from ``/chat/completions``."""
+        body = self._build_body(
+            system=system,
+            prompt=prompt,
+            context=context,
+            max_tokens=max_tokens,
+            stream=True,
+        )
+        headers = self._auth_headers()
+        client = self._get_http_client()
+        started = time.monotonic()
+
+        for attempt in range(1, self._retry_attempts + 1):
+            try:
+                async with client.stream(
+                    "POST", f"{self.base_url}/chat/completions", json=body, headers=headers
+                ) as response:
+                    if (
+                        response.status_code in _RETRYABLE_STATUS_CODES
+                        and attempt < self._retry_attempts
+                    ):
+                        await response.aread()
+                        await asyncio.sleep(self._retry_delay_for(response))
+                        continue
+
+                    self._raise_for_status(response.status_code)
+
+                    resolved_model = self.model
+                    reported_tokens = 0
+                    accumulated_chars = 0
+
+                    async for raw_line in response.aiter_lines():
+                        line = raw_line.strip()
+                        if not line or line.startswith(":") or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str:
+                            continue
+                        if data_str == "[DONE]":
+                            latency_ms = int((time.monotonic() - started) * 1000)
+                            yield LLMStreamChunk(
+                                delta="",
+                                done=True,
+                                model=resolved_model[:MAX_MODEL_LENGTH],
+                                latency_ms=latency_ms,
+                                token_count=reported_tokens or max(1, accumulated_chars // 4),
+                            )
+                            return
+
+                        try:
+                            event_payload = json.loads(data_str)
+                        except ValueError:
+                            logger.warning("LLM provider returned malformed SSE JSON")
+                            raise AppError(
+                                "SERVICE_UNAVAILABLE",
+                                "The answer provider returned an unexpected stream response.",
+                            ) from None
+
+                        if not isinstance(event_payload, dict):
+                            raise AppError(
+                                "SERVICE_UNAVAILABLE",
+                                "The answer provider returned an unexpected stream response.",
+                            )
+
+                        if isinstance(event_payload.get("error"), dict):
+                            logger.warning("LLM provider emitted an in-stream error payload")
+                            raise AppError(
+                                "SERVICE_UNAVAILABLE",
+                                "The answer provider interrupted the response stream.",
+                            )
+
+                        if event_payload.get("model"):
+                            resolved_model = str(event_payload["model"])
+
+                        usage = event_payload.get("usage")
+                        if not isinstance(usage, dict):
+                            usage = (event_payload.get("x_groq") or {}).get("usage")
+                        if isinstance(usage, dict) and isinstance(usage.get("total_tokens"), int):
+                            reported_tokens = max(0, int(usage["total_tokens"]))
+
+                        choices = event_payload.get("choices")
+                        if not isinstance(choices, list):
+                            raise AppError(
+                                "SERVICE_UNAVAILABLE",
+                                "The answer provider returned an unexpected stream response.",
+                            )
+                        if not choices:
+                            continue
+
+                        first = choices[0] if isinstance(choices[0], dict) else None
+                        if first is None:
+                            raise AppError(
+                                "SERVICE_UNAVAILABLE",
+                                "The answer provider returned an unexpected stream response.",
+                            )
+                        delta_obj = first.get("delta")
+                        if isinstance(delta_obj, dict):
+                            delta_text = delta_obj.get("content")
+                        else:
+                            msg_obj = first.get("message")
+                            delta_text = (
+                                msg_obj.get("content") if isinstance(msg_obj, dict) else None
+                            )
+                        if isinstance(delta_text, str) and delta_text:
+                            accumulated_chars += len(delta_text)
+                            yield LLMStreamChunk(
+                                delta=delta_text,
+                                done=False,
+                                model=resolved_model[:MAX_MODEL_LENGTH],
+                            )
+
+                    # Upstream closed cleanly without explicit [DONE] sentinel
+                    latency_ms = int((time.monotonic() - started) * 1000)
+                    yield LLMStreamChunk(
+                        delta="",
+                        done=True,
+                        model=resolved_model[:MAX_MODEL_LENGTH],
+                        latency_ms=latency_ms,
+                        token_count=reported_tokens or max(1, accumulated_chars // 4),
+                    )
+                    return
+            except AppError:
+                raise
+            except httpx.TimeoutException as exc:
+                if attempt < self._retry_attempts:
+                    await asyncio.sleep(self._retry_delay)
+                    continue
+                logger.warning(
+                    "LLM stream timed out after %.1fs", self.timeout.read or 0.0
+                )
+                raise AppError(
+                    "SERVICE_UNAVAILABLE",
+                    "The answer provider timed out. Please try again.",
+                ) from exc
+            except httpx.HTTPError as exc:
+                if attempt < self._retry_attempts and isinstance(
+                    exc, (httpx.ConnectError, httpx.RemoteProtocolError)
+                ):
+                    await asyncio.sleep(self._retry_delay)
+                    continue
+                logger.warning("LLM stream request failed: %s", type(exc).__name__)
+                raise AppError(
+                    "SERVICE_UNAVAILABLE",
+                    "The answer provider could not be reached. Please try again.",
+                ) from exc
+
+    @staticmethod
+    def _raise_for_status(status_code: int) -> None:
+        if status_code == 429:
+            logger.warning("LLM provider rate limited request (HTTP 429)")
+            raise AppError(
+                "TOO_MANY_REQUESTS",
+                "The answer provider is temporarily rate-limited. Please try again shortly.",
+            )
+        if status_code >= 400:
+            # status code only — upstream bodies are never surfaced or logged
+            logger.warning("LLM provider returned HTTP %d", status_code)
+            raise AppError(
+                "SERVICE_UNAVAILABLE",
+                f"The answer provider returned an error (HTTP {status_code}).",
+            )
 
 
     def _retry_delay_for(self, response: httpx.Response) -> float:
@@ -245,6 +515,7 @@ __all__ = [
     "DEFAULT_GROQ_BASE_URL",
     "DEFAULT_MAX_TOKENS",
     "GROQ_PROVIDER_NAME",
+    "LLMHttpClientManager",
     "PROVIDER_NAME",
     "OpenAIChatProvider",
 ]

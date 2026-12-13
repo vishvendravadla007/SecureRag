@@ -44,6 +44,7 @@ ranks stay internal to this module and are never exposed through the API.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import math
@@ -236,6 +237,7 @@ class TenantScopedRetriever:
         rerank_max_candidates: int | None = None,
         lexical_index: LexicalIndex | None = None,
         retrieval_mode: str = "vector",
+        retrieval_timeout_seconds: float | None = 15.0,
     ) -> None:
         self.db = db
         self.embedder = embedder
@@ -246,6 +248,7 @@ class TenantScopedRetriever:
         # only the separate retrieve_lexical() path reads this; retrieve()
         # stays vector-only until the hybrid merge
         self.lexical_index = lexical_index
+        self.retrieval_timeout_seconds = retrieval_timeout_seconds
         mode = (retrieval_mode or "").strip().lower()
         if mode not in ("vector", "hybrid"):
             raise ValueError(
@@ -261,15 +264,18 @@ class TenantScopedRetriever:
         user_id: str,
         collection_ids: list[str] | None = None,
         top_k: int = DEFAULT_TOP_K,
+        role: Role | None = None,
     ) -> list[RetrievedChunk]:
         text = self._validate(query, top_k)
-        role = await self._resolve_role(tenant_id=tenant_id, user_id=user_id)
+        resolved_role = await self._resolve_role(
+            tenant_id=tenant_id, user_id=user_id, role=role
+        )
         if self.retrieval_mode == "hybrid":
             return await self._hybrid_search(
                 query=text,
                 tenant_id=tenant_id,
                 user_id=user_id,
-                role=role,
+                role=resolved_role,
                 collection_ids=collection_ids,
                 top_k=top_k,
             )
@@ -279,7 +285,7 @@ class TenantScopedRetriever:
             vector=vector,
             tenant_id=tenant_id,
             user_id=user_id,
-            role=role,
+            role=resolved_role,
             collection_ids=collection_ids,
             top_k=top_k,
         )
@@ -292,6 +298,7 @@ class TenantScopedRetriever:
         user_id: str,
         collection_ids: list[str] | None = None,
         top_k: int = DEFAULT_TOP_K,
+        role: Role | None = None,
     ) -> list[RetrievedChunk]:
         """Lexical (keyword) candidate path — milestone 3.
 
@@ -304,12 +311,14 @@ class TenantScopedRetriever:
         index is wired.
         """
         text = self._validate(query, top_k)
-        role = await self._resolve_role(tenant_id=tenant_id, user_id=user_id)
+        resolved_role = await self._resolve_role(
+            tenant_id=tenant_id, user_id=user_id, role=role
+        )
         return await self._lexical_search(
             query=text,
             tenant_id=tenant_id,
             user_id=user_id,
-            role=role,
+            role=resolved_role,
             collection_ids=collection_ids,
             top_k=top_k,
         )
@@ -333,7 +342,9 @@ class TenantScopedRetriever:
         return text
 
     # ------------------------------------------------------- identity (server)
-    async def _resolve_role(self, *, tenant_id: str, user_id: str) -> Role:
+    async def _resolve_role(
+        self, *, tenant_id: str, user_id: str, role: Role | None = None
+    ) -> Role:
         """Look the membership up in the DB — client input is never trusted."""
         try:
             tenant_uuid = uuid.UUID(tenant_id)
@@ -342,6 +353,8 @@ class TenantScopedRetriever:
             raise AuthorizationError(
                 "TENANT_ACCESS_DENIED", "Invalid tenant or user context."
             ) from exc
+        if role is not None:
+            return role
         membership = await UserRepository(self.db).membership(user_uuid, tenant_uuid)
         if membership is None:
             # defense in depth: the caller must actually belong to this tenant
@@ -432,21 +445,49 @@ class TenantScopedRetriever:
         retrieval, not a failure.
         """
         self._require_lexical_index()
-        vector = await self._embed(query)  # exactly once, vector path only
         fetch = self._initial_fetch(top_k)
         extra_filter: dict[str, Any] | None = (
             {"collection_id": collection_ids} if collection_ids else None
         )
-        vector_candidates = await self._vector_search(
-            vector=vector,
-            tenant_id=tenant_id,
-            fetch=fetch,
-            extra_filter=extra_filter,
-            exclude_user_id=user_id,
+
+        # Concurrency safety: the vector leg only touches CPU embeddings + Qdrant
+        # (via asyncio.to_thread), whereas _lexical_candidates queries self.db.
+        # Running them in parallel avoids SQLAlchemy AsyncSession contention
+        # while removing min(vector_rtt, lexical_rtt) from the critical path.
+        async def _vector_leg() -> list[RetrievedChunk]:
+            vector = await self._embed(query)
+            return await self._vector_search(
+                vector=vector,
+                tenant_id=tenant_id,
+                fetch=fetch,
+                extra_filter=extra_filter,
+                exclude_user_id=user_id,
+            )
+
+        gather_coro = asyncio.gather(
+            _vector_leg(),
+            self._lexical_candidates(
+                query=query,
+                tenant_id=tenant_id,
+                collection_ids=collection_ids,
+                fetch=fetch,
+            ),
         )
-        lexical_candidates = await self._lexical_candidates(
-            query=query, tenant_id=tenant_id, collection_ids=collection_ids, fetch=fetch
-        )
+        try:
+            if self.retrieval_timeout_seconds and self.retrieval_timeout_seconds > 0:
+                vector_candidates, lexical_candidates = await asyncio.wait_for(
+                    gather_coro, timeout=self.retrieval_timeout_seconds
+                )
+            else:
+                vector_candidates, lexical_candidates = await gather_coro
+        except TimeoutError as exc:
+            logger.warning(
+                "Parallel hybrid retrieval timed out after %.2fs",
+                self.retrieval_timeout_seconds,
+            )
+            raise AppError(
+                "SERVICE_UNAVAILABLE", "Retrieval timed out.", status_code=503
+            ) from exc
 
         # deduplicate BEFORE authorization: one choke point over the union
         union = _union_candidates(vector_candidates, lexical_candidates)

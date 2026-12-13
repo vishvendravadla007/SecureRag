@@ -30,6 +30,7 @@ from app.models import (
     Document,
     DocumentPermission,
     KnowledgeConflict,
+    Membership,
     Message,
     RevocationEvent,
     Tenant,
@@ -633,6 +634,55 @@ class ReleLineageService:
         self.cache = cache
         self.conversation_repo = ConversationRepository(db)
         self.audit = AuditService(db)
+        self._last_doc_classifications: dict[str, str] = {}
+
+    async def _authorized_document_states(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        user_id: uuid.UUID,
+        role: Role,
+        candidate_doc_ids: list[str] | set[str],
+    ) -> dict[str, tuple[int, str]]:
+        """Single batched PostgreSQL check returning ``{doc_id: (version, security_status)}``."""
+        parsed_ids: list[uuid.UUID] = []
+        for raw_id in candidate_doc_ids:
+            if not raw_id:
+                continue
+            try:
+                parsed_ids.append(uuid.UUID(str(raw_id)))
+            except ValueError:
+                continue
+        if not parsed_ids:
+            return {}
+
+        try:
+            query = select(
+                Document.id,
+                Document.version_number,
+                Document.security_status,
+            ).where(
+                Document.tenant_id == tenant_id,
+                Document.id.in_(list(set(parsed_ids))),
+                DocumentRepository.not_revoked_clause(user_id),
+                DocumentRepository.not_blocked_by_kbpde_clause(),
+            )
+            if not role_at_least(role, Role.ADMIN):
+                query = query.where(
+                    DocumentRepository.visibility_clause(user_id, role.value)
+                )
+            rows = (await self.db.execute(query)).all()
+            return {
+                str(doc_id): (int(version_num or 1), str(sec_status or "VERIFIED"))
+                for doc_id, version_num, sec_status in rows
+            }
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.exception("Fail-closed authorization lookup error")
+            raise AppError(
+                "AUTHORIZATION_CHECK_FAILED",
+                "Could not verify document access permissions.",
+                status_code=503,
+            ) from exc
 
     async def authorized_document_ids(
         self,
@@ -643,6 +693,199 @@ class ReleLineageService:
         candidate_doc_ids: list[str] | set[str],
     ) -> set[str]:
         """Single batched PostgreSQL truth check for document visibility (fail-closed)."""
+        return set(
+            await self._authorized_document_states(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                role=role,
+                candidate_doc_ids=candidate_doc_ids,
+            )
+        )
+
+    async def verify_live_evidence_access(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        user_id: uuid.UUID,
+        role: Role | None = None,
+        candidate_doc_ids: list[str] | set[str],
+        expected_versions: dict[str, int] | None = None,
+        expected_trusts: dict[str, str] | None = None,
+    ) -> tuple[bool, str | None]:
+        """Fail-closed PostgreSQL truth check for live generation & answer release.
+
+        Validates active tenant ``Membership`` plus per-document visibility,
+        revocation status, KBPDE trust/quarantine status, and (when provided)
+        live ``version_number`` / ``security_status`` parity. Unlike
+        ``authorize_cached_documents``, permits ``restricted`` documents when
+        explicitly authorized for live generation.
+        """
+        raw_ids = {str(raw_id) for raw_id in candidate_doc_ids if raw_id}
+        parsed_ids: list[uuid.UUID] = []
+        for raw_id in raw_ids:
+            try:
+                parsed_ids.append(uuid.UUID(raw_id))
+            except ValueError:
+                return False, "DOCUMENT_ACCESS_REVOKED"
+
+        try:
+            live_role = (
+                await self.db.execute(
+                    select(Membership.role).where(
+                        Membership.tenant_id == tenant_id,
+                        Membership.user_id == user_id,
+                    )
+                )
+            ).scalar_one_or_none()
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.exception("Fail-closed membership verification error")
+            raise AppError(
+                "AUTHORIZATION_CHECK_FAILED",
+                "Could not verify tenant access permissions.",
+                status_code=503,
+            ) from exc
+
+        if live_role is None:
+            return False, "TENANT_ACCESS_REVOKED"
+
+        if not parsed_ids:
+            return True, None
+
+        unique_ids = list(set(parsed_ids))
+        try:
+            query = select(
+                Document.id,
+                Document.version_number,
+                Document.security_status,
+            ).where(
+                Document.tenant_id == tenant_id,
+                Document.id.in_(unique_ids),
+                DocumentRepository.not_revoked_clause(user_id),
+                DocumentRepository.not_blocked_by_kbpde_clause(),
+            )
+            if not role_at_least(live_role, Role.ADMIN):
+                query = query.where(
+                    DocumentRepository.visibility_clause(user_id, live_role.value)
+                )
+            rows = (await self.db.execute(query)).all()
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.exception("Fail-closed live evidence verification error")
+            raise AppError(
+                "AUTHORIZATION_CHECK_FAILED",
+                "Could not verify document access permissions.",
+                status_code=503,
+            ) from exc
+
+        rows_by_id = {
+            str(doc_id): (int(version_num or 1), str(sec_status or "VERIFIED"))
+            for doc_id, version_num, sec_status in rows
+        }
+        if len(rows_by_id) != len(unique_ids):
+            return False, "DOCUMENT_ACCESS_REVOKED"
+
+        for key, (ver, trust) in rows_by_id.items():
+            if expected_versions is not None and expected_versions.get(key) != ver:
+                return False, "DOCUMENT_EVIDENCE_STALE"
+            if expected_trusts is not None and expected_trusts.get(key) != trust:
+                return False, "DOCUMENT_EVIDENCE_STALE"
+            if trust in {"QUARANTINED", "BLOCKED", "POISONED"}:
+                return False, "DOCUMENT_ACCESS_REVOKED"
+
+        return True, None
+
+    async def authorize_with_context(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        user_id: uuid.UUID,
+        role: Role,
+        chunks: list[RetrievedChunk],
+    ) -> tuple[list[RetrievedChunk], dict[str, int], dict[str, str], set[str]]:
+        """Fail-closed Step-8 authorization + verification metadata in <= 2 queries.
+
+        Combines document visibility, version, KBPDE security status, and open
+        conflict loading so downstream CLEVE validation does not re-query the
+        same ``documents`` and ``kb_conflicts`` tables redundantly.
+        """
+        if not chunks:
+            return [], {}, {}, set()
+
+        parsed_ids: list[uuid.UUID] = []
+        for chunk in chunks:
+            if not chunk.document_id:
+                continue
+            try:
+                parsed_ids.append(uuid.UUID(str(chunk.document_id)))
+            except ValueError:
+                continue
+        unique_uuids = list(set(parsed_ids))
+        if not unique_uuids:
+            return [], {}, {}, set()
+
+        try:
+            query = select(
+                Document.id,
+                Document.version_number,
+                Document.security_status,
+                Document.classification,
+            ).where(
+                Document.tenant_id == tenant_id,
+                Document.id.in_(unique_uuids),
+                DocumentRepository.not_revoked_clause(user_id),
+                DocumentRepository.not_blocked_by_kbpde_clause(),
+            )
+            if not role_at_least(role, Role.ADMIN):
+                query = query.where(
+                    DocumentRepository.visibility_clause(user_id, role.value)
+                )
+            rows = (await self.db.execute(query)).all()
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.exception("Fail-closed authorization lookup error")
+            raise AppError(
+                "AUTHORIZATION_CHECK_FAILED",
+                "Could not verify document access permissions.",
+                status_code=503,
+            ) from exc
+
+        allowed_ids: set[str] = set()
+        doc_versions: dict[str, int] = {}
+        doc_trust_statuses: dict[str, str] = {}
+        doc_classifications: dict[str, str] = {}
+        for doc_id, version_num, sec_status, classification in rows:
+            key = str(doc_id)
+            allowed_ids.add(key)
+            doc_versions[key] = int(version_num or 1)
+            doc_trust_statuses[key] = str(sec_status or "VERIFIED")
+            doc_classifications[key] = str(classification or "internal").lower()
+        self._last_doc_classifications = doc_classifications
+
+        authorized_chunks = [c for c in chunks if c.document_id in allowed_ids]
+        if not authorized_chunks:
+            return [], {}, {}, set()
+
+        kept_doc_ids = {str(c.document_id) for c in authorized_chunks if c.document_id}
+        open_conflicts = await self._conflicted_document_ids(
+            tenant_id=tenant_id, candidate_doc_ids=kept_doc_ids
+        )
+        return authorized_chunks, doc_versions, doc_trust_statuses, open_conflicts
+
+    async def authorize_cached_documents(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        user_id: uuid.UUID,
+        role: Role,
+        candidate_doc_ids: list[str] | set[str],
+        expected_versions: dict[str, int] | None = None,
+        expected_trusts: dict[str, str] | None = None,
+        require_non_confidential: bool = False,
+    ) -> set[str]:
+        """Single live PostgreSQL check verifying permissions, versions, and trust status.
+
+        Fails closed: returns only documents that are still visible to ``user_id``
+        under ``role``, not revoked, not quarantined/blocked, match cached
+        ``version_number`` / ``security_status``, and satisfy sensitivity rules.
+        """
         parsed_ids: list[uuid.UUID] = []
         for raw_id in candidate_doc_ids:
             if not raw_id:
@@ -655,7 +898,12 @@ class ReleLineageService:
             return set()
 
         try:
-            query = select(Document.id).where(
+            query = select(
+                Document.id,
+                Document.version_number,
+                Document.security_status,
+                Document.classification,
+            ).where(
                 Document.tenant_id == tenant_id,
                 Document.id.in_(list(set(parsed_ids))),
                 DocumentRepository.not_revoked_clause(user_id),
@@ -665,15 +913,27 @@ class ReleLineageService:
                 query = query.where(
                     DocumentRepository.visibility_clause(user_id, role.value)
                 )
-            rows = (await self.db.execute(query)).scalars().all()
-            return {str(row) for row in rows}
-        except Exception as exc:  # noqa: BLE001 - fail closed
-            logger.exception("Fail-closed authorization lookup error")
-            raise AppError(
-                "AUTHORIZATION_CHECK_FAILED",
-                "Could not verify document access permissions.",
-                status_code=503,
-            ) from exc
+            rows = (await self.db.execute(query)).all()
+        except Exception:  # noqa: BLE001 - fail closed
+            logger.exception("Fail-closed cached document verification error")
+            return set()
+
+        verified: set[str] = set()
+        for doc_id, version_num, sec_status, classification in rows:
+            key = str(doc_id)
+            ver = int(version_num or 1)
+            trust = str(sec_status or "VERIFIED")
+            cls_lower = str(classification or "internal").lower()
+            if expected_versions is not None and expected_versions.get(key) != ver:
+                continue
+            if expected_trusts is not None and expected_trusts.get(key) != trust:
+                continue
+            if cls_lower == "restricted" or trust == "RESTRICTED":
+                continue
+            if require_non_confidential and cls_lower == "confidential":
+                continue
+            verified.add(key)
+        return verified
 
     async def filter_authorized_chunks(
         self,
@@ -707,8 +967,60 @@ class ReleLineageService:
         doc_versions: dict[str, int] | None = None,
         doc_trust_statuses: dict[str, str] | None = None,
         regeneration_attempts: int = 0,
-    ) -> None:
-        """Persist document/chunk lineage and extracted claim links (flush-only)."""
+        check_existing: bool = False,
+    ) -> tuple[
+        list[AnswerEvidenceLineage],
+        list[AnswerClaim],
+        dict[uuid.UUID, list[ClaimEvidenceLink]],
+    ]:
+        """Persist document/chunk lineage and extracted claim links (single flush)."""
+        if check_existing:
+            existing_lineage = list(
+                (
+                    await self.db.execute(
+                        select(AnswerEvidenceLineage)
+                        .where(
+                            AnswerEvidenceLineage.tenant_id == tenant_id,
+                            AnswerEvidenceLineage.message_id == message_id,
+                        )
+                        .order_by(AnswerEvidenceLineage.citation_index.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            existing_claims = list(
+                (
+                    await self.db.execute(
+                        select(AnswerClaim)
+                        .where(
+                            AnswerClaim.tenant_id == tenant_id,
+                            AnswerClaim.message_id == message_id,
+                        )
+                        .order_by(AnswerClaim.claim_index.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if existing_lineage or existing_claims:
+                claim_ids = [claim.id for claim in existing_claims]
+                existing_links_map: dict[uuid.UUID, list[ClaimEvidenceLink]] = {
+                    cid: [] for cid in claim_ids
+                }
+                if claim_ids:
+                    existing_links = (
+                        await self.db.execute(
+                            select(ClaimEvidenceLink).where(
+                                ClaimEvidenceLink.tenant_id == tenant_id,
+                                ClaimEvidenceLink.claim_id.in_(claim_ids),
+                            )
+                        )
+                    ).scalars().all()
+                    for link in existing_links:
+                        existing_links_map.setdefault(link.claim_id, []).append(link)
+                return existing_lineage, existing_claims, existing_links_map
+
         citation_index_by_chunk: dict[str, int] = {}
         for item in citations:
             cid = str(item.get("chunkId") or "")
@@ -729,6 +1041,7 @@ class ReleLineageService:
             chunk_idx = int((chunk.metadata or {}).get("chunk_index", idx - 1) or 0)
             doc_key = str(chunk.document_id)
             row = AnswerEvidenceLineage(
+                id=uuid.uuid4(),
                 tenant_id=tenant_id,
                 conversation_id=conversation_id,
                 message_id=message_id,
@@ -745,11 +1058,8 @@ class ReleLineageService:
                 document_version=int(versions_map.get(doc_key, 1)),
                 evidence_trust_status=str(trust_map.get(doc_key, "VERIFIED")),
             )
-            self.db.add(row)
             lineage_by_citation_index[idx] = row
             all_lineage_rows.append(row)
-
-        await self.db.flush()
 
         if cleve_claims is not None:
             claim_entries = [
@@ -781,6 +1091,10 @@ class ReleLineageService:
                 for claim_index, (claim_text, markers) in enumerate(extracted, start=1)
             ]
 
+        claim_rows: list[AnswerClaim] = []
+        link_rows: list[ClaimEvidenceLink] = []
+        links_by_claim: dict[uuid.UUID, list[ClaimEvidenceLink]] = {}
+        now = utcnow()
         for (
             claim_index,
             claim_text,
@@ -792,9 +1106,13 @@ class ReleLineageService:
             validated_text,
         ) in claim_entries:
             rele_status = (
-                "UNSUPPORTED" if cleve_status == "CONTRADICTED" else "VERIFIED"
+                "UNSUPPORTED"
+                if cleve_status in {"CONTRADICTED", "INSUFFICIENT_EVIDENCE"}
+                else "VERIFIED"
             )
+            claim_id = uuid.uuid4()
             claim = AnswerClaim(
+                id=claim_id,
                 tenant_id=tenant_id,
                 conversation_id=conversation_id,
                 message_id=message_id,
@@ -808,10 +1126,9 @@ class ReleLineageService:
                 regeneration_attempts=regeneration_attempts,
                 validated_text=validated_text,
                 revalidated_text=None,
-                last_revalidated_at=utcnow(),
+                last_revalidated_at=now,
             )
-            self.db.add(claim)
-            await self.db.flush()
+            claim_rows.append(claim)
 
             linked_rows: list[AnswerEvidenceLineage] = []
             for marker in markers:
@@ -823,19 +1140,96 @@ class ReleLineageService:
                 linked_rows = list(all_lineage_rows)
 
             seen_lineage_ids: set[uuid.UUID] = set()
+            per_claim_links: list[ClaimEvidenceLink] = []
             for lin in linked_rows:
                 if lin.id in seen_lineage_ids:
                     continue
                 seen_lineage_ids.add(lin.id)
-                self.db.add(
-                    ClaimEvidenceLink(
-                        tenant_id=tenant_id,
-                        claim_id=claim.id,
-                        lineage_id=lin.id,
-                        document_id=lin.document_id,
-                        chunk_id=lin.chunk_id,
-                    )
+                link = ClaimEvidenceLink(
+                    id=uuid.uuid4(),
+                    tenant_id=tenant_id,
+                    claim_id=claim_id,
+                    lineage_id=lin.id,
+                    document_id=lin.document_id,
+                    chunk_id=lin.chunk_id,
                 )
+                link_rows.append(link)
+                per_claim_links.append(link)
+            links_by_claim[claim_id] = per_claim_links
+
+        if all_lineage_rows:
+            self.db.add_all(all_lineage_rows)
+        if claim_rows:
+            self.db.add_all(claim_rows)
+        if link_rows:
+            self.db.add_all(link_rows)
+        if all_lineage_rows or claim_rows or link_rows:
+            await self.db.flush()
+        return all_lineage_rows, claim_rows, links_by_claim
+
+    async def serialize_created_message(
+        self,
+        *,
+        tenant: Tenant,
+        user: User,
+        role: Role,
+        message: Message,
+        lineage_rows: list[AnswerEvidenceLineage],
+        claim_rows: list[AnswerClaim],
+        links_by_claim: dict[uuid.UUID, list[ClaimEvidenceLink]],
+        has_conflicts: bool,
+        preverified_live: bool = False,
+    ) -> ChatMessageOut:
+        """Fast post-commit return path reusing freshly persisted lineage rows.
+
+        Performs ONE batched authorization query when supporting docs exist
+        (unless ``preverified_live=True`` was just verified pre-commit in the
+        same transaction) to fail closed against mid-generation revocations;
+        falls back to full ``authorize_messages`` only if access changed.
+        """
+        candidate_doc_ids = {
+            lin.source_document_id for lin in lineage_rows if lin.source_document_id
+        }
+        for cit in message.citations or []:
+            doc_id = str(cit.get("documentId") or "")
+            if doc_id:
+                candidate_doc_ids.add(doc_id)
+
+        if candidate_doc_ids and not preverified_live:
+            allowed_doc_ids = await self.authorized_document_ids(
+                tenant_id=tenant.id,
+                user_id=user.id,
+                role=role,
+                candidate_doc_ids=candidate_doc_ids,
+            )
+            if not candidate_doc_ids.issubset(allowed_doc_ids):
+                authorized = await self.authorize_messages(
+                    tenant=tenant, user=user, role=role, messages=[message]
+                )
+                if authorized:
+                    return authorized[0]
+
+        out_claims = [
+            self._serialize_claim(cl, links_by_claim.get(cl.id, []))
+            for cl in claim_rows
+        ]
+        return ChatMessageOut(
+            id=str(message.id),
+            role="assistant",
+            content=message.content,
+            citations=message.citations,
+            created_at=message.created_at,
+            model=message.model,
+            latency_ms=message.latency_ms,
+            token_count=message.token_count,
+            feedback=message.feedback,  # type: ignore[arg-type]
+            revalidation_required=any(
+                cl.verification_status == "REVALIDATION_REQUIRED" for cl in claim_rows
+            ),
+            has_conflicting_evidence=has_conflicts,
+            revoked_citation_count=0,
+            claims=out_claims or None,
+        )
 
     async def authorize_messages(
         self,
@@ -902,12 +1296,13 @@ class ReleLineageService:
                 if doc_id:
                     candidate_doc_ids.add(doc_id)
 
-        allowed_doc_ids = await self.authorized_document_ids(
+        doc_states = await self._authorized_document_states(
             tenant_id=tenant.id,
             user_id=user.id,
             role=role,
             candidate_doc_ids=candidate_doc_ids,
         )
+        allowed_doc_ids = set(doc_states)
         conflicted_doc_ids = await self._conflicted_document_ids(
             tenant_id=tenant.id, candidate_doc_ids=allowed_doc_ids
         )
@@ -947,16 +1342,34 @@ class ReleLineageService:
                     and str(cit.get("documentId")) not in allowed_doc_ids
                 }
             )
+            stale_doc_ids = sorted(
+                {
+                    lin.source_document_id
+                    for lin in msg_lineage
+                    if lin.source_document_id in doc_states
+                    and self._is_lineage_stale(lin, doc_states[lin.source_document_id])
+                }
+            )
+            stale_set = set(stale_doc_ids)
             authorized_citations = [
                 cit
                 for cit in raw_citations
                 if str(cit.get("documentId") or "") in allowed_doc_ids
+                and str(cit.get("documentId") or "") not in stale_set
             ]
-            revoked_citation_count = len(raw_citations) - len(authorized_citations)
+            revoked_citation_count = len(
+                [
+                    cit
+                    for cit in raw_citations
+                    if str(cit.get("documentId") or "") not in allowed_doc_ids
+                ]
+            )
 
-            if not revoked_doc_ids:
+            if not revoked_doc_ids and not stale_doc_ids:
                 out_claims = [
-                    self._serialize_claim(cl, links_by_claim.get(cl.id, []))
+                    self._serialize_claim(
+                        cl, links_by_claim.get(cl.id, []), allowed_doc_ids
+                    )
                     for cl in msg_claims
                 ]
                 results.append(
@@ -971,7 +1384,8 @@ class ReleLineageService:
                         token_count=msg.token_count,
                         feedback=msg.feedback,  # type: ignore[arg-type]
                         revalidation_required=any(
-                            cl.verification_status == "REVALIDATION_REQUIRED"
+                            cl.verification_status
+                            in {"REVALIDATION_REQUIRED", "REVOKED_EVIDENCE"}
                             for cl in msg_claims
                         ),
                         has_conflicting_evidence=any(
@@ -984,8 +1398,8 @@ class ReleLineageService:
                 )
                 continue
 
-            # Supporting evidence was revoked or removed: block reuse of unvalidated
-            # revoked-evidence claims and sanitize citations.
+            # Supporting evidence was revoked, removed, updated, or trust-downgraded:
+            # fail closed on affected/unlinked claims and sanitize citations/text.
             serialized_claims: list[AnswerClaimOut] = []
             safe_parts: list[str] = []
             revalidation_needed = False
@@ -995,81 +1409,74 @@ class ReleLineageService:
                 linked_docs = [
                     str(lk.document_id) if lk.document_id else "" for lk in links
                 ]
-                has_revoked_link = any(
-                    not doc_id or doc_id not in allowed_doc_ids for doc_id in linked_docs
+                has_revoked_link = (
+                    (not linked_docs and bool(revoked_doc_ids))
+                    or any(not doc_id or doc_id not in allowed_doc_ids for doc_id in linked_docs)
+                )
+                has_stale_link = (not has_revoked_link) and (
+                    (not linked_docs and bool(stale_doc_ids))
+                    or any(doc_id in stale_set for doc_id in linked_docs)
                 )
                 effective_status = cl.verification_status
-                if has_revoked_link and effective_status == "VERIFIED":
-                    effective_status = "REVALIDATION_REQUIRED"
-
-                if effective_status == "REVALIDATION_REQUIRED":
-                    revalidation_needed = True
-                    safe_parts.append(
-                        "[Claim unavailable: access to supporting evidence was revoked; "
-                        "revalidation required.]"
-                    )
-                elif effective_status == "UNSUPPORTED":
-                    safe_parts.append(
-                        cl.revalidated_text
-                        or "[Claim unsupported after evidence revocation.]"
-                    )
-                elif effective_status == "REVOKED_EVIDENCE":
+                if has_revoked_link:
+                    if effective_status not in {"REVOKED_EVIDENCE", "UNSUPPORTED"}:
+                        effective_status = "REVALIDATION_REQUIRED"
                     revalidation_needed = True
                     safe_parts.append(
                         "[Claim unavailable because supporting document access was revoked.]"
+                        if effective_status == "REVOKED_EVIDENCE"
+                        else (
+                            "[Claim unavailable: access to supporting evidence was revoked; "
+                            "revalidation required.]"
+                        )
+                    )
+                    serialized_claims.append(
+                        self._redacted_claim_out(
+                            cl,
+                            links=links,
+                            allowed_doc_ids=allowed_doc_ids,
+                            effective_status=effective_status,
+                            reason="revoked",
+                        )
+                    )
+                elif has_stale_link:
+                    effective_status = "REVALIDATION_REQUIRED"
+                    revalidation_needed = True
+                    safe_parts.append(
+                        "[Claim requires revalidation: supporting document version or "
+                        "trust status changed.]"
+                    )
+                    serialized_claims.append(
+                        self._redacted_claim_out(
+                            cl,
+                            links=links,
+                            allowed_doc_ids=allowed_doc_ids,
+                            effective_status=effective_status,
+                            reason="stale",
+                        )
                     )
                 else:
-                    safe_parts.append(cl.revalidated_text or cl.claim_text)
-
-                serialized_claims.append(
-                    AnswerClaimOut(
-                        id=str(cl.id),
-                        claim_index=cl.claim_index,
-                        claim_text=(
-                            "[Redacted: supporting access revoked]"
-                            if has_revoked_link and cl.verification_status == "VERIFIED"
-                            else cl.claim_text
-                        ),
-                        verification_status=effective_status,  # type: ignore[arg-type]
-                        cleve_status=(
-                            "INSUFFICIENT_EVIDENCE"
-                            if has_revoked_link and cl.verification_status == "VERIFIED"
-                            else cl.cleve_status  # type: ignore[arg-type]
-                        ),
-                        verification_score=(
-                            0.0
-                            if has_revoked_link and cl.verification_status == "VERIFIED"
-                            else float(getattr(cl, "verification_score", 1.0) or 0.0)
-                        ),
-                        verification_explanation=(
-                            "Supporting document access was revoked; revalidation required."
-                            if has_revoked_link and cl.verification_status == "VERIFIED"
-                            else getattr(cl, "verification_explanation", None)
-                        ),
-                        evidence_trust_status=(
-                            "REVOKED"
-                            if has_revoked_link
-                            else str(
-                                getattr(cl, "evidence_trust_status", "VERIFIED")
-                                or "VERIFIED"
-                            )
-                        ),
-                        regeneration_attempts=int(
-                            getattr(cl, "regeneration_attempts", 0) or 0
-                        ),
-                        validated_text=getattr(cl, "validated_text", None),
-                        revalidated_text=cl.revalidated_text,
-                        last_revalidated_at=cl.last_revalidated_at,
-                        supporting_document_ids=[
-                            d for d in linked_docs if d and d in allowed_doc_ids
-                        ],
-                        supporting_chunk_ids=[
-                            lk.chunk_id
-                            for lk in links
-                            if lk.document_id and str(lk.document_id) in allowed_doc_ids
-                        ],
+                    if effective_status == "REVALIDATION_REQUIRED":
+                        revalidation_needed = True
+                        safe_parts.append(
+                            "[Claim unavailable: access to supporting evidence was revoked; "
+                            "revalidation required.]"
+                        )
+                    elif effective_status == "UNSUPPORTED":
+                        safe_parts.append(
+                            cl.revalidated_text
+                            or "[Claim unsupported after evidence revocation.]"
+                        )
+                    elif effective_status == "REVOKED_EVIDENCE":
+                        revalidation_needed = True
+                        safe_parts.append(
+                            "[Claim unavailable because supporting document access was revoked.]"
+                        )
+                    else:
+                        safe_parts.append(cl.revalidated_text or cl.claim_text)
+                    serialized_claims.append(
+                        self._serialize_claim(cl, links, allowed_doc_ids)
                     )
-                )
 
             if not msg_claims:
                 # Fallback if message predates claims table: fail closed without leaking.
@@ -1077,6 +1484,9 @@ class ReleLineageService:
                 safe_content = (
                     "Access to one or more documents supporting this answer has been revoked. "
                     "Please revalidate this response against your currently authorized documents."
+                    if revoked_doc_ids
+                    else "Supporting document versions or trust status changed since this answer "
+                    "was generated. Please revalidate this response."
                 )
             else:
                 safe_content = " ".join(safe_parts)
@@ -1117,12 +1527,13 @@ class ReleLineageService:
         lineage_rows, claim_rows, links_by_claim = await self._load_message_lineage_data(
             tenant_id=tenant.id, message_id=message.id
         )
-        allowed_docs = await self.authorized_document_ids(
+        doc_states = await self._authorized_document_states(
             tenant_id=tenant.id,
             user_id=user.id,
             role=role,
             candidate_doc_ids=[lin.source_document_id for lin in lineage_rows],
         )
+        allowed_docs = set(doc_states)
         doc_names = await self._document_names(
             tenant_id=tenant.id, doc_ids=allowed_docs
         )
@@ -1134,6 +1545,15 @@ class ReleLineageService:
                 if lin.source_document_id not in allowed_docs
             }
         )
+        stale_docs = sorted(
+            {
+                lin.source_document_id
+                for lin in lineage_rows
+                if lin.source_document_id in doc_states
+                and self._is_lineage_stale(lin, doc_states[lin.source_document_id])
+            }
+        )
+        stale_set = set(stale_docs)
         lineage_out = [
             self._serialize_lineage_row(
                 lin,
@@ -1147,39 +1567,51 @@ class ReleLineageService:
         for cl in claim_rows:
             links = links_by_claim.get(cl.id, [])
             linked_docs = [str(lk.document_id) if lk.document_id else "" for lk in links]
-            has_revoked = any(not d or d not in allowed_docs for d in linked_docs)
-            eff_status = cl.verification_status
-            if has_revoked and eff_status == "VERIFIED":
-                eff_status = "REVALIDATION_REQUIRED"
-            if eff_status in {"REVALIDATION_REQUIRED", "REVOKED_EVIDENCE"}:
-                revalidation_required = True
-            claims_out.append(
-                AnswerClaimOut(
-                    id=str(cl.id),
-                    claim_index=cl.claim_index,
-                    claim_text=(
-                        "[Redacted: supporting access revoked]"
-                        if has_revoked and cl.verification_status == "VERIFIED"
-                        else cl.claim_text
-                    ),
-                    verification_status=eff_status,  # type: ignore[arg-type]
-                    revalidated_text=cl.revalidated_text,
-                    last_revalidated_at=cl.last_revalidated_at,
-                    supporting_document_ids=[d for d in linked_docs if d in allowed_docs],
-                    supporting_chunk_ids=[
-                        lk.chunk_id
-                        for lk in links
-                        if lk.document_id and str(lk.document_id) in allowed_docs
-                    ],
-                )
+            has_revoked = (
+                (not linked_docs and bool(revoked_docs))
+                or any(not d or d not in allowed_docs for d in linked_docs)
             )
+            has_stale = (not has_revoked) and (
+                (not linked_docs and bool(stale_docs))
+                or any(d in stale_set for d in linked_docs)
+            )
+            eff_status = cl.verification_status
+            if has_revoked:
+                if eff_status not in {"REVOKED_EVIDENCE", "UNSUPPORTED"}:
+                    eff_status = "REVALIDATION_REQUIRED"
+                revalidation_required = True
+                claims_out.append(
+                    self._redacted_claim_out(
+                        cl,
+                        links=links,
+                        allowed_doc_ids=allowed_docs,
+                        effective_status=eff_status,
+                        reason="revoked",
+                    )
+                )
+            elif has_stale:
+                eff_status = "REVALIDATION_REQUIRED"
+                revalidation_required = True
+                claims_out.append(
+                    self._redacted_claim_out(
+                        cl,
+                        links=links,
+                        allowed_doc_ids=allowed_docs,
+                        effective_status=eff_status,
+                        reason="stale",
+                    )
+                )
+            else:
+                if eff_status in {"REVALIDATION_REQUIRED", "REVOKED_EVIDENCE"}:
+                    revalidation_required = True
+                claims_out.append(self._serialize_claim(cl, links, allowed_docs))
         conflicted_docs = await self._conflicted_document_ids(
             tenant_id=tenant.id, candidate_doc_ids=allowed_docs
         )
         return MessageLineageOut(
             message_id=str(message.id),
             conversation_id=str(conversation.id),
-            revalidation_required=revalidation_required or bool(revoked_docs),
+            revalidation_required=revalidation_required or bool(revoked_docs) or bool(stale_docs),
             has_conflicting_evidence=any(
                 lin.source_document_id in conflicted_docs for lin in lineage_rows
             ),
@@ -1208,12 +1640,19 @@ class ReleLineageService:
         lineage_rows, claim_rows, links_by_claim = await self._load_message_lineage_data(
             tenant_id=tenant.id, message_id=message.id
         )
-        allowed_docs = await self.authorized_document_ids(
+        doc_states = await self._authorized_document_states(
             tenant_id=tenant.id,
             user_id=user.id,
             role=role,
             candidate_doc_ids=[lin.source_document_id for lin in lineage_rows],
         )
+        allowed_docs = set(doc_states)
+        stale_docs = {
+            lin.source_document_id
+            for lin in lineage_rows
+            if lin.source_document_id in doc_states
+            and self._is_lineage_stale(lin, doc_states[lin.source_document_id])
+        }
 
         # Locate originating user question for context.
         prior_question = ""
@@ -1231,6 +1670,7 @@ class ReleLineageService:
             cit
             for cit in (message.citations or [])
             if str(cit.get("documentId") or "") in allowed_docs
+            and str(cit.get("documentId") or "") not in stale_docs
         ]
         collection_names: dict[str, str] = {}
 
@@ -1244,9 +1684,20 @@ class ReleLineageService:
         for cl in claim_rows:
             links = links_by_claim.get(cl.id, [])
             linked_docs = [str(lk.document_id) if lk.document_id else "" for lk in links]
-            claim_affected = any(not d or d not in allowed_docs for d in linked_docs)
+            claim_revoked = (
+                (
+                    not linked_docs
+                    and any(lin.source_document_id not in allowed_docs for lin in lineage_rows)
+                )
+                or any(not d or d not in allowed_docs for d in linked_docs)
+            )
+            claim_stale = (not claim_revoked) and (
+                (not linked_docs and bool(stale_docs))
+                or any(d in stale_docs for d in linked_docs)
+            )
             if (
-                not claim_affected
+                not claim_revoked
+                and not claim_stale
                 and cl.verification_status == "VERIFIED"
             ):
                 final_parts.append(cl.revalidated_text or cl.claim_text)
@@ -1293,6 +1744,7 @@ class ReleLineageService:
                     except ValueError:
                         doc_uuid = None
                     next_index = len(new_citations) + 1
+                    live_state = doc_states.get(str(chunk.document_id), (1, "VERIFIED"))
                     new_lin = AnswerEvidenceLineage(
                         tenant_id=tenant.id,
                         conversation_id=conversation.id,
@@ -1309,6 +1761,8 @@ class ReleLineageService:
                             else chunk.score
                         ),
                         evidence_status="ACTIVE",
+                        document_version=live_state[0],
+                        evidence_trust_status=live_state[1],
                     )
                     self.db.add(new_lin)
                     await self.db.flush()
@@ -1329,6 +1783,10 @@ class ReleLineageService:
                             new_citations.append(built[0])
             else:
                 cl.verification_status = "UNSUPPORTED"
+                cl.cleve_status = "INSUFFICIENT_EVIDENCE"
+                cl.validated_text = None
+                if claim_revoked:
+                    cl.claim_text = "[Redacted: supporting access revoked]"
                 cl.revalidated_text = (
                     "Claim unavailable: supporting document access was revoked and "
                     "insufficient authorized alternative evidence exists."
@@ -1336,6 +1794,12 @@ class ReleLineageService:
                 cl.last_revalidated_at = now
                 unsupported_count += 1
                 final_parts.append(cl.revalidated_text)
+
+        for lin in lineage_rows:
+            if lin.source_document_id in stale_docs:
+                lin_ver, lin_trust = doc_states[lin.source_document_id]
+                lin.document_version = lin_ver
+                lin.evidence_trust_status = lin_trust
 
         updated_content = (
             " ".join(final_parts)
@@ -1384,7 +1848,23 @@ class ReleLineageService:
             revalidated_claims_count=revalidated_count,
             unsupported_claims_count=unsupported_count,
             claims=[
-                self._serialize_claim(cl, links_by_claim.get(cl.id, []), allowed_after)
+                (
+                    self._redacted_claim_out(
+                        cl,
+                        links=links_by_claim.get(cl.id, []),
+                        allowed_doc_ids=allowed_after,
+                        effective_status=cl.verification_status,
+                        reason="revoked",
+                    )
+                    if cl.verification_status == "UNSUPPORTED"
+                    and any(
+                        not lk.document_id or str(lk.document_id) not in allowed_after
+                        for lk in links_by_claim.get(cl.id, [])
+                    )
+                    else self._serialize_claim(
+                        cl, links_by_claim.get(cl.id, []), allowed_after
+                    )
+                )
                 for cl in claim_rows
             ],
             lineage=[
@@ -1422,6 +1902,7 @@ class ReleLineageService:
                 user_id=str(user.id),
                 collection_ids=collection_ids,
                 top_k=5,
+                role=role,
             )
         except Exception:
             logger.warning("Alternative retrieval failed during claim revalidation", exc_info=True)
@@ -1598,6 +2079,78 @@ class ReleLineageService:
             )
         ).all()
         return {str(cid): name for cid, name in rows}
+
+    @staticmethod
+    def _is_lineage_stale(
+        lin: AnswerEvidenceLineage, live_state: tuple[int, str]
+    ) -> bool:
+        live_ver, live_trust = live_state
+        lin_ver = int(getattr(lin, "document_version", 1) or 1)
+        lin_trust = str(getattr(lin, "evidence_trust_status", "VERIFIED") or "VERIFIED")
+        if lin_ver != live_ver:
+            return True
+        if lin_trust in {"VERIFIED", "APPROVED"} and live_trust not in {"VERIFIED", "APPROVED"}:
+            return True
+        if live_trust in {
+            "QUARANTINED",
+            "BLOCKED",
+            "POISONED",
+            "REJECTED",
+            "ANALYSIS_FAILED",
+            "DELETING",
+            "SUSPICIOUS",
+            "RESTRICTED",
+        }:
+            return True
+        return False
+
+    @staticmethod
+    def _redacted_claim_out(
+        claim: AnswerClaim,
+        *,
+        links: list[ClaimEvidenceLink],
+        allowed_doc_ids: set[str],
+        effective_status: str,
+        reason: str,
+    ) -> AnswerClaimOut:
+        is_revoked = reason == "revoked"
+        placeholder = (
+            "[Redacted: supporting access revoked]"
+            if is_revoked
+            else "[Stale: supporting evidence changed; revalidation required.]"
+        )
+        explanation = (
+            "Supporting document access was revoked; revalidation required."
+            if is_revoked
+            else (
+                "Supporting document version or trust status changed since generation; "
+                "revalidation required."
+            )
+        )
+        return AnswerClaimOut(
+            id=str(claim.id),
+            claim_index=claim.claim_index,
+            claim_text=placeholder,
+            verification_status=effective_status,  # type: ignore[arg-type]
+            cleve_status="INSUFFICIENT_EVIDENCE",
+            verification_score=0.0,
+            verification_explanation=explanation,
+            evidence_trust_status="REVOKED" if is_revoked else "STALE",
+            regeneration_attempts=int(getattr(claim, "regeneration_attempts", 0) or 0),
+            validated_text=None,
+            revalidated_text=None,
+            last_revalidated_at=claim.last_revalidated_at,
+            supporting_document_ids=[
+                str(lk.document_id)
+                for lk in links
+                if lk.document_id and str(lk.document_id) in allowed_doc_ids
+            ],
+            supporting_chunk_ids=[
+                lk.chunk_id
+                for lk in links
+                if lk.document_id and str(lk.document_id) in allowed_doc_ids
+            ],
+        )
 
     @staticmethod
     def _serialize_plain(message: Message) -> ChatMessageOut:

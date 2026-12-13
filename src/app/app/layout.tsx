@@ -3,12 +3,14 @@
 import * as React from "react";
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
+import { useQueryClient } from "@tanstack/react-query";
 import { AppShell } from "@/components/layout/app-shell";
 import { useAuthStore, useUIStore } from "@/stores/ui";
 import { getMe } from "@/lib/api/auth";
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
   const authLogin = useAuthStore((state) => state.login);
   const [hydrating, setHydrating] = React.useState(true);
@@ -29,10 +31,19 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
       try {
         const session = await getMe();
         if (cancelled) return;
+        const previousOrg = useUIStore.getState().activeOrganizationId;
+        const previousUser = useAuthStore.getState().user?.id;
+        if (
+          (previousOrg && previousOrg !== session.user.organizationId) ||
+          (previousUser && previousUser !== session.user.id)
+        ) {
+          queryClient.clear();
+        }
         authLogin(session.user, session.organizations);
         useUIStore.getState().setActiveOrganization(session.user.organizationId);
       } catch {
         if (cancelled) return;
+        queryClient.clear();
         useAuthStore.getState().logout();
         router.replace("/login");
       } finally {
@@ -42,7 +53,7 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [router, authLogin]);
+  }, [router, authLogin, queryClient]);
 
   if (hydrating || !user) {
     return (

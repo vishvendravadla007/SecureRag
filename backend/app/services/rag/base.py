@@ -41,6 +41,15 @@ class GenerationResult:
     token_count: int = 0
 
 
+@dataclass
+class LLMStreamChunk:
+    delta: str = ""
+    done: bool = False
+    model: str = ""
+    latency_ms: int = 0
+    token_count: int = 0
+
+
 @runtime_checkable
 class DocumentProcessor(Protocol):
     async def process(

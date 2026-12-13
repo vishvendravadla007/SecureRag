@@ -6,7 +6,7 @@ import uuid
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import lazyload, selectinload
 
 from app.models import ApiKey, Conversation, Message
 
@@ -35,16 +35,17 @@ class ConversationRepository:
         conversation_id: uuid.UUID,
         *,
         user_id: uuid.UUID | None = None,
+        include_messages: bool = True,
     ) -> Conversation | None:
         """Tenant-scoped (and optionally owner-scoped) fetch."""
-        query = (
-            select(Conversation)
-            .options(selectinload(Conversation.messages))
-            .where(
-                Conversation.id == conversation_id,
-                Conversation.tenant_id == tenant_id,
-            )
+        query = select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.tenant_id == tenant_id,
         )
+        if include_messages:
+            query = query.options(selectinload(Conversation.messages))
+        else:
+            query = query.options(lazyload(Conversation.messages))
         if user_id is not None:
             query = query.where(Conversation.user_id == user_id)
         result = await self.db.execute(query)

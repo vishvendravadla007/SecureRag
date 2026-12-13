@@ -11,6 +11,7 @@ from app.core.dependencies import (
     CurrentTenant,
     CurrentUser,
     DbSession,
+    ReleCacheDep,
     StorageDep,
     VectorStoreDep,
     client_context,
@@ -78,6 +79,7 @@ async def review_kb_document(
     settings: AppSettings,
     vector_store: VectorStoreDep,
     storage: StorageDep,
+    rele_cache: ReleCacheDep,
 ) -> SecurityAssessmentSummaryOut:
     ip_address, user_agent = client_context(request)
     lexical_index = get_lexical_index(settings, db=db)
@@ -87,6 +89,7 @@ async def review_kb_document(
         vector_store=vector_store,
         lexical_index=lexical_index,
         storage=storage,
+        cache=rele_cache,
     ).review_document(
         tenant=tenant,
         actor=user,
@@ -111,6 +114,7 @@ async def rescan_kb_document(
     settings: AppSettings,
     vector_store: VectorStoreDep,
     storage: StorageDep,
+    rele_cache: ReleCacheDep,
 ) -> SecurityAssessmentSummaryOut:
     ip_address, user_agent = client_context(request)
     lexical_index = get_lexical_index(settings, db=db)
@@ -120,6 +124,7 @@ async def rescan_kb_document(
         vector_store=vector_store,
         lexical_index=lexical_index,
         storage=storage,
+        cache=rele_cache,
     ).rescan_document(
         tenant=tenant,
         actor=user,
@@ -155,9 +160,10 @@ async def resolve_kb_conflict(
     user: CurrentUser,
     db: DbSession,
     settings: AppSettings,
+    rele_cache: ReleCacheDep,
 ) -> KnowledgeConflictOut:
     ip_address, user_agent = client_context(request)
-    return await KbpdeService(db, settings=settings).resolve_conflict(
+    return await KbpdeService(db, settings=settings, cache=rele_cache).resolve_conflict(
         tenant=tenant,
         actor=user,
         conflict_id=conflict_id,

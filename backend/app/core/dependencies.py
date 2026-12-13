@@ -88,11 +88,17 @@ def get_app_rele_cache(request: Request) -> ReleCacheService:
     return cache
 
 
+def get_app_llm_http_client(request: Request):
+    """App-scoped persistent LLM HTTP client manager (None if absent)."""
+    return getattr(request.app.state, "llm_http_client", None)
+
+
 DbSession = Annotated[AsyncSession, Depends(get_db)]
 AppSettings = Annotated[Settings, Depends(get_app_settings)]
 VectorStoreDep = Annotated[VectorStore, Depends(get_app_vector_store)]
 StorageDep = Annotated[Storage, Depends(get_app_storage)]
 ReleCacheDep = Annotated[ReleCacheService, Depends(get_app_rele_cache)]
+LLMHttpClientDep = Annotated[object | None, Depends(get_app_llm_http_client)]
 
 
 _bearer_scheme = HTTPBearer(

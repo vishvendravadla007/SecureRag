@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { useSearchParams } from "next/navigation";
+import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   Eraser,
@@ -22,8 +23,21 @@ import {
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/common/skeletons";
 import { ConversationList } from "@/components/chat/conversation-list";
-import { Message, StreamingIndicator } from "@/components/chat/message";
+import { Message } from "@/components/chat/message";
 import { MessageInput } from "@/components/chat/message-input";
+import {
+  appendMessageToken,
+  classifyChatError,
+  createChatScopeGuard,
+  createTokenBatcher,
+  mergeRefetchedConversations,
+  patchMessageInConversations,
+  removeMessagePairOrAssistant,
+  resolveStreamStageLabel,
+  type ChatScopeGuard,
+  type StreamStage,
+  type TokenBatcher,
+} from "@/components/chat/streaming-helpers";
 import { SourcePreview } from "@/components/chat/source-preview";
 import { UploadDialog } from "@/components/documents/upload-dialog";
 import {
@@ -34,14 +48,22 @@ import {
 } from "@/lib/api/chat";
 import { ApiError, USE_MOCKS } from "@/lib/api/client";
 import {
+  queryKeys,
   useCollections,
   useConversations,
   useDeleteConversation,
   useDocument,
   useRevalidateMessage,
 } from "@/lib/queries";
+import { useAuthStore, useUIStore } from "@/stores/ui";
 import { suggestedQuestions as mockSuggestedQuestions } from "@/lib/mock/conversations";
-import type { ChatMessage, Citation, Collection, Conversation } from "@/lib/types";
+import type {
+  ChatMessage,
+  Citation,
+  CleveMessageVerifyResponse,
+  Collection,
+  Conversation,
+} from "@/lib/types";
 
 const defaultStarterQuestions = [
   "Summarize the key policies in our knowledge base",
@@ -76,6 +98,9 @@ export function ChatWindow() {
   const searchParams = useSearchParams();
   const collectionParam = searchParams.get("collection");
   const documentParam = searchParams.get("document");
+  const queryClient = useQueryClient();
+  const activeOrgId = useUIStore((state) => state.activeOrganizationId);
+  const currentUserId = useAuthStore((state) => state.user?.id ?? "");
 
   const conversationsQuery = useConversations();
   const collections = useCollections();
@@ -88,12 +113,39 @@ export function ChatWindow() {
   const [collectionId, setCollectionId] = React.useState(collectionParam || "all");
   const [input, setInput] = React.useState("");
   const [generating, setGenerating] = React.useState(false);
+  const [streamStage, setStreamStage] = React.useState<StreamStage>("retrieving");
   const [activeCitation, setActiveCitation] = React.useState<Citation | null>(null);
   const [mobileListOpen, setMobileListOpen] = React.useState(false);
   const [uploadOpen, setUploadOpen] = React.useState(false);
 
   const abortRef = React.useRef<AbortController | null>(null);
+  const convoFetchAbortRef = React.useRef<AbortController | null>(null);
+  const batcherRef = React.useRef<TokenBatcher | null>(null);
+  const inFlightRef = React.useRef(false);
+  const inFlightConvIdRef = React.useRef<string | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
+  const scrollRafRef = React.useRef<number | null>(null);
+  const conversationsRef = React.useRef<Conversation[] | null>(null);
+  const activeIdRef = React.useRef<string | null>(null);
+  const collectionIdRef = React.useRef<string>(collectionId);
+  const scopeGuardRef = React.useRef<ChatScopeGuard>(
+    createChatScopeGuard(activeOrgId, currentUserId),
+  );
+
+  conversationsRef.current = conversations;
+  activeIdRef.current = activeId;
+  collectionIdRef.current = collectionId;
+
+  React.useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      convoFetchAbortRef.current?.abort();
+      batcherRef.current?.cancel();
+      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
 
   React.useEffect(() => {
     if (collectionParam) {
@@ -117,247 +169,620 @@ export function ChatWindow() {
   }, [documentParam, focusedDocument.data]);
 
   React.useEffect(() => {
-    if (conversations === null && conversationsQuery.data) {
-      setConversations(conversationsQuery.data);
-      if (!collectionParam && !documentParam) {
-        setActiveId(conversationsQuery.data[0]?.id ?? null);
+    if (!scopeGuardRef.current.syncScope(activeOrgId, currentUserId)) return;
+    abortRef.current?.abort();
+    convoFetchAbortRef.current?.abort();
+    batcherRef.current?.cancel();
+    inFlightRef.current = false;
+    inFlightConvIdRef.current = null;
+    activeIdRef.current = null;
+    setGenerating(false);
+    setStreamStage("retrieving");
+    setConversations(null);
+    setActiveId(null);
+    setActiveCitation(null);
+    setInput("");
+  }, [activeOrgId, currentUserId]);
+
+  React.useEffect(() => {
+    if (conversationsQuery.isError) {
+      const err = conversationsQuery.error;
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+        setConversations([]);
+        setActiveId(null);
+        setActiveCitation(null);
       }
+      return;
     }
-  }, [conversations, conversationsQuery.data, collectionParam, documentParam]);
+    if (!conversationsQuery.data) return;
+    const remote = conversationsQuery.data;
+    setConversations((current) =>
+      mergeRefetchedConversations(current, remote, inFlightConvIdRef.current),
+    );
+    setActiveId((currentActive) => {
+      if (currentActive === null) {
+        return !collectionParam && !documentParam ? (remote[0]?.id ?? null) : null;
+      }
+      if (
+        remote.some((item) => item.id === currentActive) ||
+        inFlightConvIdRef.current === currentActive
+      ) {
+        return currentActive;
+      }
+      setActiveCitation(null);
+      return remote[0]?.id ?? null;
+    });
+  }, [
+    conversationsQuery.data,
+    conversationsQuery.isError,
+    conversationsQuery.error,
+    collectionParam,
+    documentParam,
+  ]);
+
+  const active = React.useMemo(
+    () => conversations?.find((item) => item.id === activeId) ?? null,
+    [conversations, activeId],
+  );
+  const messages = React.useMemo(() => active?.messages ?? [], [active]);
+  const lastMessage = messages[messages.length - 1];
+  const lastMessageContent = lastMessage?.content ?? "";
+  const lastMessageId = lastMessage?.id;
+  const stageLabel = React.useMemo(() => resolveStreamStageLabel(streamStage), [streamStage]);
 
   React.useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-  });
+    if (!el) return;
+    if (generating) {
+      if (scrollRafRef.current !== null) return;
+      if (typeof requestAnimationFrame === "function") {
+        scrollRafRef.current = requestAnimationFrame(() => {
+          scrollRafRef.current = null;
+          el.scrollTop = el.scrollHeight;
+        });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+      return;
+    }
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: "smooth",
+    });
+  }, [activeId, messages.length, lastMessageContent, generating]);
 
-  const active = conversations?.find((item) => item.id === activeId) ?? null;
-  const messages = active?.messages ?? [];
-
-  const patchConversation = (id: string, updater: (conversation: Conversation) => Conversation) =>
-    setConversations((current) =>
-      current ? current.map((item) => (item.id === id ? updater(item) : item)) : current,
-    );
-
-  const patchMessage = (conversationId: string, messageId: string, patch: Partial<ChatMessage>) =>
-    patchConversation(conversationId, (conversation) => ({
-      ...conversation,
-      messages: conversation.messages.map((message) =>
-        message.id === messageId ? { ...message, ...patch } : message,
-      ),
-      updatedAt: new Date().toISOString(),
-    }));
-
-  const ensureConversation = async (): Promise<string> => {
-    if (activeId) return activeId;
-    const created = await createConversation(
-      "New conversation",
-      collectionId === "all" ? null : collectionId,
-    );
-    setConversations((current) => [created, ...(current ?? [])]);
-    setActiveId(created.id);
-    return created.id;
-  };
-
-  const send = async (raw: string) => {
-    const question = raw.trim();
-    if (!question || generating) return;
-
-    setGenerating(true);
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    let conversationId: string | null = null;
-    let assistantId: string | null = null;
-
-    try {
-      conversationId = await ensureConversation();
-      const userMessage: ChatMessage = {
-        id: newId("msg"),
-        role: "user",
-        content: question,
-        createdAt: new Date().toISOString(),
-      };
-      assistantId = newId("msg");
-      const assistantMessage: ChatMessage = {
-        id: assistantId,
-        role: "assistant",
-        content: "",
-        citations: [],
-        createdAt: new Date().toISOString(),
-      };
-
+  const patchConversation = React.useCallback(
+    (id: string, updater: (conversation: Conversation) => Conversation) =>
       setConversations((current) =>
-        (current ?? []).map((item) =>
-          item.id === conversationId
-            ? {
-                ...item,
-                title:
-                  item.messages.length === 0 && item.title === "New conversation"
-                    ? question.slice(0, 48)
-                    : item.title,
-                messageCount: item.messages.length + 2,
-                updatedAt: new Date().toISOString(),
-                messages: [...item.messages, userMessage, assistantMessage],
-              }
-            : item,
-        ),
-      );
-      setInput("");
+        current ? current.map((item) => (item.id === id ? updater(item) : item)) : current,
+      ),
+    [],
+  );
 
-      const result = await streamAnswer(
-        question,
-        {
-          signal: controller.signal,
-          onToken: (token) =>
-            setConversations((current) =>
-              (current ?? []).map((item) =>
-                item.id === conversationId
-                  ? {
-                      ...item,
-                      messages: item.messages.map((message) =>
-                        message.id === assistantId
-                          ? { ...message, content: message.content + token }
-                          : message,
-                      ),
-                    }
-                  : item,
-              ),
+  const patchMessage = React.useCallback(
+    (conversationId: string, messageId: string, patch: Partial<ChatMessage>) =>
+      setConversations((current) =>
+        patchMessageInConversations(current, conversationId, messageId, patch),
+      ),
+    [],
+  );
+
+  const runAnswerRequest = React.useCallback(
+    async (
+      rawQuestion: string,
+      retryTarget?: { conversationId: string; userMessage: ChatMessage; assistantId: string },
+    ) => {
+      const question = rawQuestion.trim();
+      if (!question || inFlightRef.current) return;
+
+      const requestEpoch = scopeGuardRef.current.epoch();
+      inFlightRef.current = true;
+      setGenerating(true);
+      setStreamStage("retrieving");
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      let conversationId: string | null = retryTarget?.conversationId ?? null;
+      let assistantId: string | null = retryTarget?.assistantId ?? null;
+
+      const batcher = createTokenBatcher((delta) => {
+        if (scopeGuardRef.current.isStale(requestEpoch)) return;
+        if (!conversationId || !assistantId) return;
+        setStreamStage("streaming");
+        setConversations((current) =>
+          appendMessageToken(current, conversationId!, assistantId!, delta),
+        );
+      });
+      batcherRef.current = batcher;
+
+      try {
+        if (!conversationId) {
+          if (activeIdRef.current) {
+            conversationId = activeIdRef.current;
+          } else {
+            const activeCollection = collectionIdRef.current;
+            const created = await createConversation(
+              "New conversation",
+              activeCollection === "all" ? null : activeCollection,
+            );
+            if (controller.signal.aborted || scopeGuardRef.current.isStale(requestEpoch)) {
+              throw new DOMException("Aborted", "AbortError");
+            }
+            conversationId = created.id;
+            activeIdRef.current = created.id;
+            setConversations((current) => [created, ...(current ?? [])]);
+            setActiveId(created.id);
+          }
+        }
+        if (scopeGuardRef.current.isStale(requestEpoch)) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        inFlightConvIdRef.current = conversationId;
+
+        let userMessage: ChatMessage;
+        let assistantMessage: ChatMessage;
+
+        if (retryTarget) {
+          userMessage = retryTarget.userMessage;
+          assistantMessage = {
+            id: retryTarget.assistantId,
+            role: "assistant",
+            content: "",
+            citations: [],
+            provisional: false,
+            verified: false,
+            cancelled: false,
+            error: undefined,
+            errorCode: undefined,
+            errorRetryable: undefined,
+            claims: undefined,
+            createdAt: new Date().toISOString(),
+          };
+          patchMessage(conversationId, retryTarget.assistantId, {
+            content: "",
+            citations: [],
+            provisional: false,
+            verified: false,
+            cancelled: false,
+            error: undefined,
+            errorCode: undefined,
+            errorRetryable: undefined,
+            claims: undefined,
+          });
+        } else {
+          userMessage = {
+            id: newId("msg"),
+            role: "user",
+            content: question,
+            createdAt: new Date().toISOString(),
+          };
+          assistantId = newId("msg");
+          assistantMessage = {
+            id: assistantId,
+            role: "assistant",
+            content: "",
+            citations: [],
+            provisional: false,
+            verified: false,
+            createdAt: new Date().toISOString(),
+          };
+
+          const targetConvId = conversationId;
+          setConversations((current) =>
+            (current ?? []).map((item) =>
+              item.id === targetConvId
+                ? {
+                    ...item,
+                    title:
+                      item.messages.length === 0 && item.title === "New conversation"
+                        ? question.slice(0, 48)
+                        : item.title,
+                    messageCount: item.messages.length + 2,
+                    updatedAt: new Date().toISOString(),
+                    messages: [...item.messages, userMessage, assistantMessage],
+                  }
+                : item,
             ),
-          onCitations: (citations) =>
-            conversationId && assistantId && patchMessage(conversationId, assistantId, { citations }),
-          onMeta: (meta) =>
-            conversationId && assistantId && patchMessage(conversationId, assistantId, meta),
-        },
-        conversationId,
-        { user: userMessage, assistant: assistantMessage },
-      );
+          );
+          setInput("");
+        }
 
-      if (conversationId && assistantId) {
-        patchMessage(conversationId, assistantId, {
-          id: result.id ?? assistantId,
+        const targetConvId = conversationId;
+        const targetAssistantId = assistantId!;
+        const result = await streamAnswer(
+          question,
+          {
+            signal: controller.signal,
+            onToken: (token) => {
+              if (scopeGuardRef.current.isStale(requestEpoch)) return;
+              setStreamStage("streaming");
+              batcher.push(token);
+            },
+            onCitations: (citations) => {
+              if (scopeGuardRef.current.isStale(requestEpoch)) return;
+              batcher.flush();
+              patchMessage(targetConvId, targetAssistantId, { citations });
+            },
+            onMeta: (meta) => {
+              if (scopeGuardRef.current.isStale(requestEpoch)) return;
+              if (meta.stage) {
+                setStreamStage(meta.stage);
+              } else if (meta.cached) {
+                setStreamStage("cached");
+              } else if (meta.verified) {
+                setStreamStage("streaming");
+              } else if (meta.provisional) {
+                setStreamStage("generating");
+              } else {
+                setStreamStage("verifying");
+              }
+              patchMessage(targetConvId, targetAssistantId, {
+                model: meta.model,
+                latencyMs: meta.latencyMs,
+                tokenCount: meta.tokenCount,
+                provisional: Boolean(meta.provisional),
+                verified: Boolean(meta.verified),
+                cached: meta.cached,
+                hasConflictingEvidence: meta.hasConflictingEvidence,
+              });
+            },
+            onFinalMessage: (verified) => {
+              if (scopeGuardRef.current.isStale(requestEpoch)) return;
+              batcher.flush();
+              patchMessage(targetConvId, targetAssistantId, {
+                ...verified,
+                provisional: false,
+                verified: true,
+                cancelled: false,
+                error: undefined,
+                errorCode: undefined,
+                errorRetryable: undefined,
+              });
+            },
+          },
+          targetConvId,
+          { user: userMessage, assistant: assistantMessage },
+        );
+
+        if (scopeGuardRef.current.isStale(requestEpoch)) return;
+        batcher.flush();
+        patchMessage(targetConvId, targetAssistantId, {
+          id: result.id ?? targetAssistantId,
           content: result.content,
           citations: result.citations,
           model: result.model,
           latencyMs: result.latencyMs,
           tokenCount: result.tokenCount,
+          provisional: false,
+          verified: true,
+          cancelled: false,
+          error: undefined,
+          errorCode: undefined,
+          errorRetryable: undefined,
+          revalidationRequired: result.revalidationRequired,
+          hasConflictingEvidence: result.hasConflictingEvidence,
+          revokedCitationCount: result.revokedCitationCount,
+          claims: result.claims,
         });
-      }
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
-        toast.info("Generation stopped.");
-      } else {
-        if (conversationId && assistantId) {
-          patchMessage(conversationId, assistantId, {
-            content: "Something went wrong while generating an answer. Please try again.",
-          });
-        }
-        toast.error(
-          error instanceof ApiError ? error.message : "Failed to generate an answer.",
-        );
-      }
-    } finally {
-      setGenerating(false);
-      abortRef.current = null;
-    }
-  };
-
-  const stop = () => abortRef.current?.abort();
-
-  const regenerate = (messageId: string) => {
-    const index = messages.findIndex((message) => message.id === messageId);
-    const previousUser = [...messages.slice(0, index)].reverse().find((m) => m.role === "user");
-    if (!previousUser) return;
-    setConversations((current) =>
-      (current ?? []).map((item) =>
-        item.id === activeId
-          ? {
-              ...item,
-              messages: item.messages.filter(
-                (message) => message.id !== messageId && message.id !== previousUser.id,
-              ),
-              messageCount: Math.max(item.messageCount - 2, 0),
+        void queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.conversation(targetConvId) });
+      } catch (error) {
+        batcher.cancel();
+        if (scopeGuardRef.current.isStale(requestEpoch)) return;
+        if (error instanceof DOMException && error.name === "AbortError") {
+          if (conversationId && assistantId) {
+            const existingMsg = conversationsRef.current
+              ?.find((item) => item.id === conversationId)
+              ?.messages.find((m) => m.id === assistantId);
+            if (existingMsg && existingMsg.content.trim().length > 0 && existingMsg.verified) {
+              patchMessage(conversationId, assistantId, {
+                provisional: false,
+                verified: false,
+                cancelled: true,
+              });
+            } else {
+              const targetConvId = conversationId;
+              const targetAssistantId = assistantId;
+              setConversations((current) =>
+                removeMessagePairOrAssistant(current, targetConvId, targetAssistantId),
+              );
             }
-          : item,
-      ),
-    );
-    void send(previousUser.content);
-  };
-
-  const handleFeedback = (messageId: string, feedback: "up" | "down") => {
-    if (activeId) patchMessage(activeId, messageId, { feedback });
-    void submitFeedback(messageId, feedback)
-      .then(() => {
-        toast.success(feedback === "up" ? "Thanks for the feedback." : "Feedback recorded.");
-      })
-      .catch((error) => {
-        toast.error(error instanceof Error ? error.message : "Could not save feedback.");
-      });
-  };
-
-  const handleRevalidate = (messageId: string) => {
-    const convId = activeId;
-    revalidateMutation.mutate(messageId, {
-      onSuccess: (res) => {
-        if (convId) {
-          patchMessage(convId, messageId, {
-            content: res.content,
-            citations: res.citations,
-            revalidationRequired: res.revalidationRequired,
-            revokedCitationCount: 0,
-            claims: res.claims,
-          });
+          }
+          toast.info("Generation stopped.");
+        } else {
+          const classified = classifyChatError(error);
+          if (conversationId && assistantId) {
+            // Fail closed: clear partial unverified or revoked batch text/citations cleanly.
+            patchMessage(conversationId, assistantId, {
+              content: "",
+              citations: [],
+              claims: undefined,
+              provisional: false,
+              verified: false,
+              cancelled: false,
+              error: classified.message,
+              errorCode: classified.code,
+              errorRetryable: classified.retryable,
+            });
+          }
+          setActiveCitation(null);
+          if (classified.authRevoked || (error instanceof ApiError && error.status === 409)) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
+            if (conversationId) {
+              const refreshedConvId = conversationId;
+              void queryClient.invalidateQueries({
+                queryKey: queryKeys.conversation(refreshedConvId),
+              });
+              void getConversation(refreshedConvId, convoFetchAbortRef.current?.signal)
+                .then((fresh) => {
+                  if (
+                    scopeGuardRef.current.isStale(requestEpoch) ||
+                    inFlightConvIdRef.current === refreshedConvId
+                  ) {
+                    return;
+                  }
+                  patchConversation(refreshedConvId, () => fresh);
+                })
+                .catch(() => undefined);
+            }
+          }
+          toast.error(classified.message);
         }
-      },
-    });
-  };
+      } finally {
+        batcher.cancel();
+        if (!scopeGuardRef.current.isStale(requestEpoch)) {
+          batcherRef.current = null;
+          inFlightRef.current = false;
+          inFlightConvIdRef.current = null;
+          setGenerating(false);
+          setStreamStage("retrieving");
+          abortRef.current = null;
+        }
+      }
+    },
+    [patchConversation, patchMessage, queryClient],
+  );
 
-  const selectConversation = async (id: string) => {
-    setActiveId(id);
-    setMobileListOpen(false);
-    const local = conversations?.find((item) => item.id === id);
-    if (local) {
-      setCollectionId(local.collectionId ?? "all");
-    }
-    try {
-      const fresh = await getConversation(id);
-      patchConversation(id, () => fresh);
-      setCollectionId(fresh.collectionId ?? "all");
-    } catch {
-      // keep locally cached messages if transient fetch fails
-    }
-  };
+  const send = React.useCallback(
+    (raw: string) => runAnswerRequest(raw),
+    [runAnswerRequest],
+  );
 
-  const startNewConversation = () => {
+  const stop = React.useCallback(() => {
+    abortRef.current?.abort();
+  }, []);
+
+  const findTurnUserQuestion = React.useCallback(
+    (conversationId: string, assistantMessageId: string): { userMessage: ChatMessage; index: number } | null => {
+      const targetConv = conversationsRef.current?.find((item) => item.id === conversationId);
+      if (!targetConv) return null;
+      const idx = targetConv.messages.findIndex((message) => message.id === assistantMessageId);
+      if (idx <= 0) return null;
+      for (let i = idx - 1; i >= 0; i--) {
+        if (targetConv.messages[i].role === "user") {
+          return { userMessage: targetConv.messages[i], index: idx };
+        }
+      }
+      return null;
+    },
+    [],
+  );
+
+  const regenerate = React.useCallback(
+    (messageId: string) => {
+      const convId = activeIdRef.current;
+      if (!convId || inFlightRef.current) return;
+      const found = findTurnUserQuestion(convId, messageId);
+      if (!found) return;
+      setConversations((current) =>
+        (current ?? []).map((item) =>
+          item.id === convId
+            ? {
+                ...item,
+                messages: item.messages.filter(
+                  (message) => message.id !== messageId && message.id !== found.userMessage.id,
+                ),
+                messageCount: Math.max(item.messageCount - 2, 0),
+              }
+            : item,
+        ),
+      );
+      void runAnswerRequest(found.userMessage.content);
+    },
+    [findTurnUserQuestion, runAnswerRequest],
+  );
+
+  const retryMessage = React.useCallback(
+    (messageId: string) => {
+      const convId = activeIdRef.current;
+      if (!convId || inFlightRef.current) return;
+      const found = findTurnUserQuestion(convId, messageId);
+      if (!found) return;
+      void runAnswerRequest(found.userMessage.content, {
+        conversationId: convId,
+        userMessage: found.userMessage,
+        assistantId: messageId,
+      });
+    },
+    [findTurnUserQuestion, runAnswerRequest],
+  );
+
+  const handleFeedback = React.useCallback(
+    (messageId: string, feedback: "up" | "down") => {
+      const convId = activeIdRef.current;
+      if (convId) patchMessage(convId, messageId, { feedback });
+      void submitFeedback(messageId, feedback)
+        .then(() => {
+          toast.success(feedback === "up" ? "Thanks for the feedback." : "Feedback recorded.");
+        })
+        .catch((error) => {
+          toast.error(error instanceof Error ? error.message : "Could not save feedback.");
+        });
+    },
+    [patchMessage],
+  );
+
+  const handleCitationClick = React.useCallback(
+    (citation: Citation) => setActiveCitation(citation),
+    [],
+  );
+
+  const handleClaimsVerified = React.useCallback(
+    (res: CleveMessageVerifyResponse) => {
+      const convId = res.conversationId || activeIdRef.current;
+      if (!convId) return;
+      patchMessage(convId, res.messageId, {
+        content: res.content,
+        citations: res.citations,
+        revalidationRequired: res.revalidationRequired,
+        hasConflictingEvidence: res.hasConflictingEvidence,
+        claims: res.claims,
+      });
+    },
+    [patchMessage],
+  );
+
+  const handleRevalidate = React.useCallback(
+    (messageId: string) => {
+      const requestEpoch = scopeGuardRef.current.epoch();
+      const convId = activeIdRef.current;
+      revalidateMutation.mutate(messageId, {
+        onSuccess: (res) => {
+          if (scopeGuardRef.current.isStale(requestEpoch)) return;
+          const targetConv = res.conversationId || convId;
+          if (targetConv) {
+            patchMessage(targetConv, messageId, {
+              content: res.content,
+              citations: res.citations,
+              revalidationRequired: res.revalidationRequired,
+              revokedCitationCount: 0,
+              claims: res.claims,
+            });
+          }
+        },
+      });
+    },
+    [patchMessage, revalidateMutation],
+  );
+
+  const selectConversation = React.useCallback(
+    async (id: string) => {
+      const requestEpoch = scopeGuardRef.current.epoch();
+      abortRef.current?.abort();
+      convoFetchAbortRef.current?.abort();
+      const fetchController = new AbortController();
+      convoFetchAbortRef.current = fetchController;
+
+      activeIdRef.current = id;
+      setActiveId(id);
+      setActiveCitation(null);
+      setMobileListOpen(false);
+      const local = conversationsRef.current?.find((item) => item.id === id);
+      if (local) {
+        setCollectionId(local.collectionId ?? "all");
+      }
+      try {
+        const fresh = await getConversation(id, fetchController.signal);
+        if (
+          fetchController.signal.aborted ||
+          scopeGuardRef.current.isStale(requestEpoch) ||
+          activeIdRef.current !== id
+        ) {
+          return;
+        }
+        patchConversation(id, () => fresh);
+        setCollectionId(fresh.collectionId ?? "all");
+      } catch (error) {
+        if (
+          fetchController.signal.aborted ||
+          scopeGuardRef.current.isStale(requestEpoch) ||
+          activeIdRef.current !== id
+        ) {
+          return;
+        }
+        if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+          patchConversation(id, (existing) => ({
+            ...existing,
+            messages: [],
+            messageCount: 0,
+          }));
+          toast.error("Conversation history is no longer accessible.");
+        }
+      }
+    },
+    [patchConversation],
+  );
+
+  const startNewConversation = React.useCallback(() => {
+    abortRef.current?.abort();
+    convoFetchAbortRef.current?.abort();
+    activeIdRef.current = null;
     setActiveId(null);
     setInput("");
     setActiveCitation(null);
     setMobileListOpen(false);
-  };
+  }, []);
 
-  const removeConversation = (id: string) => {
-    deleteConversation.mutate(id, {
-      onSuccess: () => {
-        setConversations((current) => (current ?? []).filter((item) => item.id !== id));
-        if (activeId === id) setActiveId(null);
-      },
-    });
-  };
-
-  const list = (
-    <ConversationList
-      conversations={conversations ?? []}
-      activeId={activeId}
-      onSelect={(id) => void selectConversation(id)}
-      onNew={startNewConversation}
-      onDelete={removeConversation}
-    />
+  const removeConversation = React.useCallback(
+    (id: string) => {
+      if (activeIdRef.current === id) {
+        abortRef.current?.abort();
+      }
+      deleteConversation.mutate(id, {
+        onSuccess: () => {
+          setConversations((current) => (current ?? []).filter((item) => item.id !== id));
+          if (activeIdRef.current === id) setActiveId(null);
+        },
+      });
+    },
+    [deleteConversation],
   );
 
-  const lastAssistant = [...messages].reverse().find((message) => message.role === "assistant");
+  const handleSelectConversation = React.useCallback(
+    (id: string) => {
+      void selectConversation(id);
+    },
+    [selectConversation],
+  );
+
+  const handleSubmitInput = React.useCallback(() => {
+    void send(input);
+  }, [input, send]);
+
+  const handleFollowUp = React.useCallback(
+    (question: string) => {
+      void send(question);
+    },
+    [send],
+  );
+
+  const handleAttach = React.useCallback(() => setUploadOpen(true), []);
+
+  const list = React.useMemo(
+    () => (
+      <ConversationList
+        conversations={conversations ?? []}
+        activeId={activeId}
+        onSelect={handleSelectConversation}
+        onNew={startNewConversation}
+        onDelete={removeConversation}
+      />
+    ),
+    [conversations, activeId, handleSelectConversation, startNewConversation, removeConversation],
+  );
+
+  const lastAssistant = React.useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "assistant") return messages[i];
+    }
+    return undefined;
+  }, [messages]);
   const showFollowUps =
     Boolean(lastAssistant) &&
     !generating &&
-    lastAssistant?.id === messages[messages.length - 1]?.id &&
+    !lastAssistant?.error &&
+    !lastAssistant?.revalidationRequired &&
+    lastAssistant?.id === lastMessageId &&
     (lastAssistant?.citations?.length ?? 0) > 0;
 
   return (
@@ -446,41 +871,43 @@ export function ChatWindow() {
             ) : messages.length === 0 ? (
               <EmptyChat
                 collections={collections.data ?? []}
-                onPick={(question) => void send(question)}
+                disabled={generating}
+                onPick={handleFollowUp}
               />
             ) : (
-              messages.map((message) => (
-                <Message
-                  key={message.id}
-                  message={message}
-                  streaming={
-                    generating && message.id === messages[messages.length - 1]?.id
-                  }
-                  activeCitation={
-                    activeCitation && message.citations?.some((c) => c.index === activeCitation.index)
-                      ? activeCitation.index
-                      : null
-                  }
-                  onCitationClick={(citation) => setActiveCitation(citation)}
-                  onFeedback={handleFeedback}
-                  onRegenerate={regenerate}
-                  onRevalidate={handleRevalidate}
-                  revalidating={
-                    revalidateMutation.isPending && revalidateMutation.variables === message.id
-                  }
-                  suggestedFollowUps={
-                    showFollowUps && message.id === lastAssistant?.id
-                      ? pickFollowUps(message.content)
-                      : undefined
-                  }
-                  onFollowUp={(question) => void send(question)}
-                />
-              ))
+              messages.map((message) => {
+                const isStreamingMessage = generating && message.id === lastMessageId;
+                return (
+                  <Message
+                    key={message.id}
+                    message={message}
+                    streaming={isStreamingMessage}
+                    stageLabel={isStreamingMessage ? stageLabel : undefined}
+                    actionsDisabled={generating}
+                    activeCitation={
+                      activeCitation && message.citations?.some((c) => c.index === activeCitation.index)
+                        ? activeCitation.index
+                        : null
+                    }
+                    onCitationClick={handleCitationClick}
+                    onFeedback={handleFeedback}
+                    onRegenerate={regenerate}
+                    onRetry={retryMessage}
+                    onRevalidate={handleRevalidate}
+                    onClaimsVerified={handleClaimsVerified}
+                    revalidating={
+                      revalidateMutation.isPending && revalidateMutation.variables === message.id
+                    }
+                    suggestedFollowUps={
+                      showFollowUps && message.id === lastAssistant?.id
+                        ? pickFollowUps(message.content)
+                        : undefined
+                    }
+                    onFollowUp={handleFollowUp}
+                  />
+                );
+              })
             )}
-
-            {generating && messages[messages.length - 1]?.content === "" ? (
-              <StreamingIndicator />
-            ) : null}
           </div>
         </div>
 
@@ -489,9 +916,9 @@ export function ChatWindow() {
             <MessageInput
               value={input}
               onChange={setInput}
-              onSubmit={() => void send(input)}
+              onSubmit={handleSubmitInput}
               onStop={stop}
-              onAttach={() => setUploadOpen(true)}
+              onAttach={handleAttach}
               generating={generating}
               disabled={conversations === null}
             />
@@ -513,11 +940,13 @@ export function ChatWindow() {
   );
 }
 
-function EmptyChat({
+const EmptyChat = React.memo(function EmptyChat({
   collections,
+  disabled,
   onPick,
 }: {
   collections: Collection[];
+  disabled?: boolean;
   onPick: (question: string) => void;
 }) {
   const starters =
@@ -544,8 +973,9 @@ function EmptyChat({
           <button
             key={question}
             type="button"
+            disabled={disabled}
             onClick={() => onPick(question)}
-            className="rounded-lg border bg-card p-3 text-left text-sm transition-colors hover:border-primary/50 hover:bg-muted/50"
+            className="rounded-lg border bg-card p-3 text-left text-sm transition-colors hover:border-primary/50 hover:bg-muted/50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {question}
           </button>
@@ -558,4 +988,4 @@ function EmptyChat({
       </div>
     </div>
   );
-}
+});

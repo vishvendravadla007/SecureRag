@@ -16,6 +16,7 @@ import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/common/skeletons";
 import { ErrorState } from "@/components/common/error-state";
 import { useDocument, useDocumentPages } from "@/lib/queries";
+import { ApiError } from "@/lib/api/client";
 import { downloadDocument } from "@/lib/api/documents";
 import { saveBlob } from "@/lib/download";
 import { cn } from "@/lib/utils";
@@ -58,6 +59,10 @@ export function SourcePreview({ citation, onOpenChange }: SourcePreviewProps) {
 
   const list = pages.data ?? [];
   const currentPage = list[pageIndex];
+  const accessDenied =
+    pages.isError &&
+    pages.error instanceof ApiError &&
+    (pages.error.status === 403 || pages.error.status === 404);
 
   const move = (delta: number) =>
     setPageIndex((current) => Math.min(Math.max(current + delta, 0), list.length - 1));
@@ -88,7 +93,7 @@ export function SourcePreview({ citation, onOpenChange }: SourcePreviewProps) {
                 variant="outline"
                 size="sm"
                 onClick={() => void handleDownload()}
-                disabled={downloading || !documentId}
+                disabled={downloading || !documentId || accessDenied}
                 aria-label="Download document"
               >
                 <Download className="h-4 w-4" />
@@ -96,6 +101,7 @@ export function SourcePreview({ citation, onOpenChange }: SourcePreviewProps) {
               <Button
                 variant="outline"
                 size="sm"
+                disabled={accessDenied}
                 onClick={() => {
                   onOpenChange(false);
                   router.push(`/app/documents/${documentId}`);
@@ -180,9 +186,13 @@ export function SourcePreview({ citation, onOpenChange }: SourcePreviewProps) {
             </div>
           ) : pages.isError ? (
             <ErrorState
-              title="Preview unavailable"
-              description="We couldn't load this page. Try opening the full document instead."
-              onRetry={() => void pages.refetch()}
+              title={accessDenied ? "Source access unavailable" : "Preview unavailable"}
+              description={
+                accessDenied
+                  ? "Your access to this supporting document was revoked or the document was removed."
+                  : "We couldn't load this page. Try opening the full document instead."
+              }
+              onRetry={accessDenied ? undefined : () => void pages.refetch()}
             />
           ) : currentPage ? (
             <article

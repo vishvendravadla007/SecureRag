@@ -57,6 +57,7 @@ from app.services.kbpde_analyzer import (
     trigram_cosine_similarity,
 )
 from app.services.rag.base import LexicalIndex, VectorStore
+from app.services.rele_cache import ReleCacheService
 from app.services.storage import Storage
 
 logger = logging.getLogger("securerag.kbpde")
@@ -87,8 +88,10 @@ class KbpdeService:
         vector_store: VectorStore | None = None,
         lexical_index: LexicalIndex | None = None,
         storage: Storage | None = None,
+        cache: ReleCacheService | None = None,
     ) -> None:
         self.db = db
+        self.cache = cache
         self.settings = settings or Settings(_env_file=None)
         self.vector_store = vector_store
         self.lexical_index = lexical_index
@@ -1154,6 +1157,12 @@ class KbpdeService:
             metadata={"decision": action, "status": new_status, "note": note or ""},
         )
         await self.db.commit()
+        if self.cache is not None:
+            await self.cache.invalidate_document(
+                tenant_id=str(tenant.id),
+                document_id=str(doc.id),
+            )
+            await self.cache.invalidate_tenant(tenant_id=str(tenant.id))
         detail = await self.get_document_detail(tenant=tenant, document_id=doc.id)
         return detail.assessment
 
@@ -1248,6 +1257,12 @@ class KbpdeService:
             metadata={"security_status": doc.security_status, "risk_score": str(doc.risk_score)},
         )
         await self.db.commit()
+        if self.cache is not None:
+            await self.cache.invalidate_document(
+                tenant_id=str(tenant.id),
+                document_id=str(doc.id),
+            )
+            await self.cache.invalidate_tenant(tenant_id=str(tenant.id))
         detail = await self.get_document_detail(tenant=tenant, document_id=doc.id)
         return detail.assessment
 
@@ -1294,6 +1309,14 @@ class KbpdeService:
             },
         )
         await self.db.commit()
+        if self.cache is not None:
+            for doc_id in (conflict.doc_a_id, conflict.doc_b_id):
+                if doc_id is not None:
+                    await self.cache.invalidate_document(
+                        tenant_id=str(tenant.id),
+                        document_id=str(doc_id),
+                    )
+            await self.cache.invalidate_tenant(tenant_id=str(tenant.id))
 
         docs_by_id: dict[uuid.UUID, Document] = {}
         ref_ids = [d for d in (conflict.doc_a_id, conflict.doc_b_id) if d is not None]

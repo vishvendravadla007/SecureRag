@@ -12,6 +12,7 @@ from app.core.dependencies import (
     CurrentTenant,
     CurrentUser,
     DbSession,
+    ReleCacheDep,
     client_context,
     require_permission,
 )
@@ -77,9 +78,10 @@ async def update_user(
     actor: CurrentUser,
     membership: CurrentMembership,
     db: DbSession,
+    rele_cache: ReleCacheDep,
 ) -> UserOut:
     ip_address, user_agent = client_context(request)
-    return await UserService(db).update_user(
+    return await UserService(db, cache=rele_cache).update_user(
         tenant=tenant,
         actor=actor,
         actor_role=membership.role,
@@ -103,9 +105,10 @@ async def remove_user(
     actor: CurrentUser,
     membership: CurrentMembership,
     db: DbSession,
+    rele_cache: ReleCacheDep,
 ) -> Response:
     ip_address, user_agent = client_context(request)
-    await UserService(db).remove_user(
+    await UserService(db, cache=rele_cache).remove_user(
         tenant=tenant,
         actor=actor,
         actor_role=membership.role,

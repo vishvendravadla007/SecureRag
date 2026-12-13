@@ -18,12 +18,12 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.exceptions import NotFoundError
-from app.core.permissions import Role
+from app.core.exceptions import AppError, AuthorizationError, NotFoundError
+from app.core.permissions import Role, has_permission
 from app.models import (
     AnswerClaim,
     AnswerEvidenceLineage,
@@ -35,6 +35,7 @@ from app.models import (
     User,
     utcnow,
 )
+from app.repositories import UserRepository
 from app.repositories.chat import ConversationRepository
 from app.schemas.cleve import (
     CleveClaimVerificationOut,
@@ -481,13 +482,17 @@ class CleveService:
         collection_names: dict[str, str],
         provider: Any | None = None,
         max_tokens: int = 1024,
+        preloaded_context: tuple[dict[str, int], dict[str, str], set[str]] | None = None,
     ) -> ValidatedAnswerResult:
         """Verify draft claims against authorized chunks; allow at most 1 regeneration."""
-        doc_versions, doc_trust_statuses, open_conflict_docs = (
-            await self.load_document_verification_context(
-                tenant_id=tenant_id, chunks=context
+        if preloaded_context is not None:
+            doc_versions, doc_trust_statuses, open_conflict_docs = preloaded_context
+        else:
+            doc_versions, doc_trust_statuses, open_conflict_docs = (
+                await self.load_document_verification_context(
+                    tenant_id=tenant_id, chunks=context
+                )
             )
-        )
         support_threshold = float(getattr(self.settings, "cleve_support_threshold", 0.65))
         max_regen = int(getattr(self.settings, "cleve_max_regenerations", 1))
         cleve_enabled = bool(getattr(self.settings, "cleve_enabled", True))
@@ -689,14 +694,25 @@ class CleveService:
             .scalars()
             .all()
         )
-        allowed_docs = await ReleLineageService(
-            self.db, settings=self.settings
-        ).authorized_document_ids(
+        rele_svc = ReleLineageService(self.db, settings=self.settings)
+        doc_states = await rele_svc._authorized_document_states(
             tenant_id=tenant.id,
             user_id=user.id,
             role=role,
             candidate_doc_ids=[lin.source_document_id for lin in lineage_rows],
         )
+        allowed_docs = set(doc_states)
+        revoked_docs = {
+            lin.source_document_id
+            for lin in lineage_rows
+            if lin.source_document_id not in allowed_docs
+        }
+        stale_docs = {
+            lin.source_document_id
+            for lin in lineage_rows
+            if lin.source_document_id in doc_states
+            and rele_svc._is_lineage_stale(lin, doc_states[lin.source_document_id])
+        }
         authorized_chunk_ids = [
             lin.chunk_id
             for lin in lineage_rows
@@ -757,12 +773,19 @@ class CleveService:
         for cl in claim_rows:
             links = links_by_claim.get(cl.id, [])
             linked_docs = [str(lk.document_id) if lk.document_id else "" for lk in links]
-            has_revoked = any(not d or d not in allowed_docs for d in linked_docs)
+            has_revoked = (
+                (not linked_docs and bool(revoked_docs))
+                or any(not d or d not in allowed_docs for d in linked_docs)
+            )
+            has_stale = (not has_revoked) and (
+                (not linked_docs and bool(stale_docs))
+                or any(d in stale_docs for d in linked_docs)
+            )
             markers = [int(m.group(1)) for m in _CITATION_MARKER_RE.finditer(cl.claim_text)]
             if has_revoked:
                 res = ClaimVerificationResult(
                     claim_index=cl.claim_index,
-                    claim_text=cl.claim_text,
+                    claim_text="[Redacted: supporting access revoked]",
                     markers=markers,
                     cleve_status="INSUFFICIENT_EVIDENCE",
                     verification_score=0.0,
@@ -780,40 +803,59 @@ class CleveService:
                     open_conflict_doc_ids=open_conflict_docs,
                     doc_trust_statuses=doc_trust_statuses,
                 )
+                if has_stale and res.cleve_status != "SUPPORTED":
+                    cl.verification_status = "REVALIDATION_REQUIRED"
             cl.cleve_status = res.cleve_status
             cl.verification_score = res.verification_score
             cl.verification_explanation = res.explanation
             cl.evidence_trust_status = res.evidence_trust_status
             cl.last_revalidated_at = utcnow()
             results.append(res)
-            serialized_claims.append(
-                AnswerClaimOut(
-                    id=str(cl.id),
-                    claim_index=cl.claim_index,
-                    claim_text=(
-                        "[Redacted: supporting access revoked]"
-                        if has_revoked
-                        else cl.claim_text
-                    ),
-                    verification_status=cl.verification_status,  # type: ignore[arg-type]
-                    cleve_status=cl.cleve_status,  # type: ignore[arg-type]
-                    verification_score=cl.verification_score,
-                    verification_explanation=cl.verification_explanation,
-                    evidence_trust_status=cl.evidence_trust_status,
-                    regeneration_attempts=cl.regeneration_attempts,
-                    validated_text=cl.validated_text,
-                    revalidated_text=cl.revalidated_text,
-                    last_revalidated_at=cl.last_revalidated_at,
-                    supporting_document_ids=[
-                        d for d in linked_docs if d and d in allowed_docs
-                    ],
-                    supporting_chunk_ids=[
-                        lk.chunk_id
-                        for lk in links
-                        if lk.document_id and str(lk.document_id) in allowed_docs
-                    ],
+            if has_revoked:
+                serialized_claims.append(
+                    rele_svc._redacted_claim_out(
+                        cl,
+                        links=links,
+                        allowed_doc_ids=allowed_docs,
+                        effective_status=cl.verification_status,
+                        reason="revoked",
+                    )
                 )
-            )
+            elif has_stale and res.cleve_status != "SUPPORTED":
+                serialized_claims.append(
+                    rele_svc._redacted_claim_out(
+                        cl,
+                        links=links,
+                        allowed_doc_ids=allowed_docs,
+                        effective_status="REVALIDATION_REQUIRED",
+                        reason="stale",
+                    )
+                )
+            else:
+                serialized_claims.append(
+                    AnswerClaimOut(
+                        id=str(cl.id),
+                        claim_index=cl.claim_index,
+                        claim_text=cl.claim_text,
+                        verification_status=cl.verification_status,  # type: ignore[arg-type]
+                        cleve_status=cl.cleve_status,  # type: ignore[arg-type]
+                        verification_score=cl.verification_score,
+                        verification_explanation=cl.verification_explanation,
+                        evidence_trust_status=cl.evidence_trust_status,
+                        regeneration_attempts=cl.regeneration_attempts,
+                        validated_text=cl.validated_text,
+                        revalidated_text=cl.revalidated_text,
+                        last_revalidated_at=cl.last_revalidated_at,
+                        supporting_document_ids=[
+                            d for d in linked_docs if d and d in allowed_docs
+                        ],
+                        supporting_chunk_ids=[
+                            lk.chunk_id
+                            for lk in links
+                            if lk.document_id and str(lk.document_id) in allowed_docs
+                        ],
+                    )
+                )
 
         await self.audit.log(
             user=user,
@@ -840,20 +882,24 @@ class CleveService:
                 "PARTIALLY_SUPPORTED",
             }
         )
-        authorized_citations = [
-            cit
-            for cit in (message.citations or [])
-            if str(cit.get("documentId") or "") in allowed_docs
-        ]
+        safe_view = (
+            await rele_svc.authorize_messages(
+                tenant=tenant, user=user, role=role, messages=[message]
+            )
+        )[0]
         return CleveMessageVerifyOut(
             message_id=str(message.id),
             conversation_id=str(conversation.id),
-            content=message.content,
-            citations=authorized_citations,
+            content=safe_view.content,
+            citations=safe_view.citations or [],
             overall_status=overall,  # type: ignore[arg-type]
             regeneration_attempts=max((c.regeneration_attempts for c in claim_rows), default=0),
-            revalidation_required=any(
-                c.verification_status == "REVALIDATION_REQUIRED" for c in claim_rows
+            revalidation_required=bool(
+                safe_view.revalidation_required
+                or any(
+                    c.verification_status in {"REVALIDATION_REQUIRED", "REVOKED_EVIDENCE"}
+                    for c in claim_rows
+                )
             ),
             has_conflicting_evidence=any(
                 c.cleve_status == "CONFLICTING_EVIDENCE" for c in claim_rows
@@ -863,18 +909,161 @@ class CleveService:
             claims=serialized_claims,
         )
 
-    async def overview(
-        self, *, tenant_id: uuid.UUID, limit: int = 50
-    ) -> CleveOverviewOut:
-        counts_rows = (
-            await self.db.execute(
-                select(AnswerClaim.cleve_status, func.count())
-                .where(AnswerClaim.tenant_id == tenant_id)
-                .group_by(AnswerClaim.cleve_status)
-            )
-        ).all()
-        counts = {str(status): int(cnt) for status, cnt in counts_rows}
+    @staticmethod
+    def _classify_overview_claim(
+        *,
+        db_cleve_status: str,
+        db_verif_status: str,
+        entries: list[tuple[ClaimEvidenceLink, AnswerEvidenceLineage | None]],
+        doc_states: dict[str, tuple[int, str]],
+        conflicted_docs: set[str],
+        rele_svc: Any,
+    ) -> tuple[str, str, str, bool, str | None, list[str], list[str]]:
+        """Evaluate live authorization, version/trust parity, and redaction policy.
 
+        Returns ``(cleve_status, verif_status, trust_status, redact, redaction_reason,
+        valid_doc_ids, valid_chunk_ids)``.
+        """
+        if not entries:
+            verif = (
+                "REVALIDATION_REQUIRED"
+                if db_verif_status == "REVALIDATION_REQUIRED"
+                else "UNSUPPORTED"
+            )
+            return ("NOT_VERIFIABLE", verif, "UNVERIFIED", True, "unlinked", [], [])
+
+        has_deleted = False
+        has_revoked = False
+        has_outdated = False
+        valid_doc_ids: list[str] = []
+        valid_chunk_ids: list[str] = []
+
+        for lk, lin in entries:
+            if lk.document_id is None:
+                has_deleted = True
+                continue
+            doc_id = str(lk.document_id)
+            if lin is not None and lin.evidence_status == "DELETED":
+                has_deleted = True
+                continue
+            if doc_id not in doc_states or (
+                lin is not None and lin.evidence_status == "REVOKED"
+            ):
+                has_revoked = True
+                continue
+            if lin is not None and rele_svc._is_lineage_stale(lin, doc_states[doc_id]):
+                has_outdated = True
+                continue
+            valid_doc_ids.append(doc_id)
+            valid_chunk_ids.append(lk.chunk_id)
+
+        if has_revoked or has_deleted:
+            verif = (
+                "UNSUPPORTED"
+                if db_verif_status == "UNSUPPORTED"
+                else "REVOKED_EVIDENCE"
+            )
+            trust = "DELETED" if has_deleted and not has_revoked else "REVOKED"
+            reason = "deleted" if has_deleted and not has_revoked else "revoked"
+            return (
+                "INSUFFICIENT_EVIDENCE",
+                verif,
+                trust,
+                True,
+                reason,
+                valid_doc_ids,
+                valid_chunk_ids,
+            )
+
+        if has_outdated:
+            return (
+                "INSUFFICIENT_EVIDENCE",
+                "REVALIDATION_REQUIRED",
+                "OUTDATED",
+                True,
+                "outdated",
+                valid_doc_ids,
+                valid_chunk_ids,
+            )
+
+        if any(doc_id in conflicted_docs for doc_id in valid_doc_ids) or (
+            db_cleve_status == "CONFLICTING_EVIDENCE"
+        ):
+            verif = (
+                "REVALIDATION_REQUIRED"
+                if any(doc_id in conflicted_docs for doc_id in valid_doc_ids)
+                else db_verif_status
+            )
+            return (
+                "CONFLICTING_EVIDENCE",
+                verif,
+                "CONFLICTED",
+                False,
+                None,
+                valid_doc_ids,
+                valid_chunk_ids,
+            )
+
+        return (
+            db_cleve_status,
+            db_verif_status,
+            "VERIFIED",
+            False,
+            None,
+            valid_doc_ids,
+            valid_chunk_ids,
+        )
+
+    async def overview(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        user_id: uuid.UUID | None = None,
+        role: Role | None = None,
+        limit: int = 50,
+    ) -> CleveOverviewOut:
+        """Administrative security audit view over tenant CLEVE claims (fail-closed)."""
+        from app.services.rele_service import ReleLineageService
+
+        if user_id is None or role is None:
+            raise AuthorizationError(
+                "AUTHORIZATION_CHECK_FAILED",
+                "Authenticated principal and role are required for claims overview.",
+            )
+
+        try:
+            membership = await UserRepository(self.db).membership(user_id, tenant_id)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            logger.exception("Fail-closed membership lookup error in CLEVE overview")
+            raise AppError(
+                "AUTHORIZATION_CHECK_FAILED",
+                "Could not verify tenant access permissions.",
+                status_code=503,
+            ) from exc
+
+        if membership is None:
+            raise AuthorizationError(
+                "TENANT_ACCESS_DENIED",
+                "You are not a member of the requested organization.",
+            )
+        live_role = membership.role
+        if not has_permission(live_role, "view_audit_logs"):
+            raise AuthorizationError(
+                "INSUFFICIENT_ROLE",
+                "This action requires the 'view_audit_logs' permission.",
+            )
+
+        all_claims = list(
+            (
+                await self.db.execute(
+                    select(
+                        AnswerClaim.id,
+                        AnswerClaim.cleve_status,
+                        AnswerClaim.verification_status,
+                    ).where(AnswerClaim.tenant_id == tenant_id)
+                )
+            ).all()
+        )
         recent_claims_rows = list(
             (
                 await self.db.execute(
@@ -887,46 +1076,119 @@ class CleveService:
             .scalars()
             .all()
         )
-        claim_ids = [c.id for c in recent_claims_rows]
-        links_map: dict[uuid.UUID, list[ClaimEvidenceLink]] = {}
-        if claim_ids:
-            for lk in (
-                await self.db.execute(
-                    select(ClaimEvidenceLink).where(
-                        ClaimEvidenceLink.tenant_id == tenant_id,
-                        ClaimEvidenceLink.claim_id.in_(claim_ids),
-                    )
-                )
-            ).scalars():
-                links_map.setdefault(lk.claim_id, []).append(lk)
 
-        recent_out = [
-            CleveClaimVerificationOut(
-                id=str(cl.id),
-                message_id=str(cl.message_id),
-                claim_index=cl.claim_index,
-                claim_text=cl.claim_text,
-                cleve_status=cl.cleve_status,  # type: ignore[arg-type]
-                verification_status=cl.verification_status,  # type: ignore[arg-type]
-                verification_score=cl.verification_score,
-                verification_explanation=cl.verification_explanation,
-                evidence_trust_status=cl.evidence_trust_status,
-                regeneration_attempts=cl.regeneration_attempts,
-                validated_text=cl.validated_text,
-                supporting_document_ids=[
-                    str(lk.document_id)
-                    for lk in links_map.get(cl.id, [])
-                    if lk.document_id
-                ],
-                supporting_chunk_ids=[
-                    lk.chunk_id for lk in links_map.get(cl.id, [])
-                ],
-                created_at=cl.created_at,
+        link_entries_by_claim: dict[
+            uuid.UUID, list[tuple[ClaimEvidenceLink, AnswerEvidenceLineage | None]]
+        ] = {}
+        candidate_doc_ids: set[str] = set()
+        if all_claims:
+            joined_rows = (
+                await self.db.execute(
+                    select(ClaimEvidenceLink, AnswerEvidenceLineage)
+                    .outerjoin(
+                        AnswerEvidenceLineage,
+                        ClaimEvidenceLink.lineage_id == AnswerEvidenceLineage.id,
+                    )
+                    .where(ClaimEvidenceLink.tenant_id == tenant_id)
+                )
+            ).all()
+            for lk, lin in joined_rows:
+                link_entries_by_claim.setdefault(lk.claim_id, []).append((lk, lin))
+                if lk.document_id:
+                    candidate_doc_ids.add(str(lk.document_id))
+                elif lin is not None and lin.source_document_id:
+                    candidate_doc_ids.add(str(lin.source_document_id))
+
+        rele_svc = ReleLineageService(self.db, settings=self.settings)
+        doc_states = await rele_svc._authorized_document_states(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role=live_role,
+            candidate_doc_ids=candidate_doc_ids,
+        )
+        conflicted_docs = await rele_svc._conflicted_document_ids(
+            tenant_id=tenant_id, candidate_doc_ids=set(doc_states)
+        )
+
+        counts: dict[str, int] = {}
+        classifications: dict[
+            uuid.UUID, tuple[str, str, str, bool, str | None, list[str], list[str]]
+        ] = {}
+        for claim_id, db_cleve, db_verif in all_claims:
+            classified = self._classify_overview_claim(
+                db_cleve_status=str(db_cleve),
+                db_verif_status=str(db_verif),
+                entries=link_entries_by_claim.get(claim_id, []),
+                doc_states=doc_states,
+                conflicted_docs=conflicted_docs,
+                rele_svc=rele_svc,
             )
-            for cl in recent_claims_rows
-        ]
+            classifications[claim_id] = classified
+            eff_cleve = classified[0]
+            counts[eff_cleve] = counts.get(eff_cleve, 0) + 1
+
+        _redaction_messages = {
+            "revoked": (
+                "[Redacted: supporting evidence revoked or unavailable]",
+                "Supporting document access was revoked or blocked; claim content redacted.",
+            ),
+            "deleted": (
+                "[Redacted: supporting source document deleted]",
+                "Supporting document was deleted; claim content redacted.",
+            ),
+            "outdated": (
+                "[Redacted: supporting evidence outdated or downgraded; revalidation required]",
+                "Supporting document version or trust status changed; revalidation required.",
+            ),
+            "unlinked": (
+                "[Redacted: supporting evidence unverified (no evidence links)]",
+                "Claim has no verifiable evidence links; content withheld fail-closed.",
+            ),
+        }
+
+        recent_out: list[CleveClaimVerificationOut] = []
+        for cl in recent_claims_rows:
+            (
+                eff_cleve,
+                eff_verif,
+                eff_trust,
+                redact,
+                reason,
+                valid_docs,
+                valid_chunks,
+            ) = classifications[cl.id]
+            if redact:
+                claim_text, explanation = _redaction_messages[reason or "revoked"]
+                validated_text = None
+                score = 0.0
+            else:
+                claim_text = cl.claim_text
+                explanation = cl.verification_explanation
+                validated_text = cl.validated_text
+                score = cl.verification_score
+                if eff_trust == "VERIFIED":
+                    eff_trust = cl.evidence_trust_status
+
+            recent_out.append(
+                CleveClaimVerificationOut(
+                    id=str(cl.id),
+                    message_id=str(cl.message_id),
+                    claim_index=cl.claim_index,
+                    claim_text=claim_text,
+                    cleve_status=eff_cleve,  # type: ignore[arg-type]
+                    verification_status=eff_verif,  # type: ignore[arg-type]
+                    verification_score=score,
+                    verification_explanation=explanation,
+                    evidence_trust_status=eff_trust,
+                    regeneration_attempts=cl.regeneration_attempts,
+                    validated_text=validated_text,
+                    supporting_document_ids=valid_docs,
+                    supporting_chunk_ids=valid_chunks,
+                    created_at=cl.created_at,
+                )
+            )
         return CleveOverviewOut(
-            total_claims=sum(counts.values()),
+            total_claims=len(all_claims),
             supported_claims=counts.get("SUPPORTED", 0),
             partially_supported_claims=counts.get("PARTIALLY_SUPPORTED", 0),
             insufficient_claims=counts.get("INSUFFICIENT_EVIDENCE", 0),
