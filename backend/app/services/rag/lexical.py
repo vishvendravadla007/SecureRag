@@ -134,6 +134,102 @@ def _fts_tokens(query: str) -> list[str]:
     return [token for token in tokens if token.upper() not in ("AND", "OR", "NOT")]
 
 
+_LEXICAL_STOPWORDS = frozenset(
+    {
+        "a",
+        "about",
+        "all",
+        "an",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "being",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "doc",
+        "document",
+        "documents",
+        "docx",
+        "does",
+        "file",
+        "files",
+        "for",
+        "from",
+        "give",
+        "had",
+        "has",
+        "have",
+        "her",
+        "here",
+        "his",
+        "how",
+        "in",
+        "is",
+        "it",
+        "its",
+        "json",
+        "many",
+        "md",
+        "me",
+        "much",
+        "my",
+        "of",
+        "on",
+        "our",
+        "pdf",
+        "please",
+        "present",
+        "said",
+        "say",
+        "says",
+        "should",
+        "show",
+        "some",
+        "tell",
+        "that",
+        "the",
+        "their",
+        "there",
+        "these",
+        "this",
+        "those",
+        "to",
+        "txt",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "your",
+    }
+)
+
+
+def _content_tokens(tokens: list[str]) -> list[str]:
+    """Drop conversational stopwords & bare extensions when substantive terms exist."""
+    filtered = [token for token in tokens if token.casefold() not in _LEXICAL_STOPWORDS]
+    return filtered or tokens
+
+
+def _distinct_term_matches(text_value: str, search_tokens: list[str]) -> int:
+    """Count how many unique query tokens appear in ``text_value`` (case-insensitive)."""
+    lowered = (text_value or "").casefold()
+    words = {tok.casefold() for tok in _fts_tokens(lowered)}
+    return sum(1 for tok in dict.fromkeys(t.casefold() for t in search_tokens) if tok in words)
+
+
 def _bounded_fetch(top_k: Any) -> int | None:
     """Clamp ``top_k`` to the retrieval hard cap; unusable values yield none.
 
@@ -225,8 +321,14 @@ class SqlLexicalIndex:
     ) -> list[RetrievedChunk]:
         """Phase 1: ranked chunk ids from the FTS5 mirror; phase 2: hydrate
         canonical rows (which re-asserts the tenant fence and applies the
-        collection filter — the mirror is never trusted alone for metadata)."""
-        match = " ".join(f'"{token}"' for token in tokens)
+        collection filter — the mirror is never trusted alone for metadata).
+
+        Uses substantive (non-stopword) terms with strict AND first; falls back
+        to OR over those same sanitized tokens only when strict AND yields no
+        rows so natural-language questions still surface relevant chunks.
+        """
+        search_tokens = _content_tokens(tokens)
+        and_match = " ".join(f'"{token}"' for token in search_tokens)
         with self.db.sync_session.no_autoflush:
             exists = (await self.db.execute(text(_FTS5_EXISTS))).scalar_one()
             if not exists:
@@ -235,12 +337,27 @@ class SqlLexicalIndex:
                 await self.db.execute(
                     text(_FTS5_MATCH),
                     {
-                        "match": match,
+                        "match": and_match,
                         "tenant_id": str(tenant_uuid),
                         "fetch": fetch,
                     },
                 )
             ).fetchall()
+            used_or_fallback = False
+            if not ranked and len(search_tokens) >= 2:
+                used_or_fallback = True
+                or_match = " OR ".join(f'"{token}"' for token in search_tokens)
+                or_fetch = min(max(fetch * 2, fetch), MAX_TOP_K)
+                ranked = (
+                    await self.db.execute(
+                        text(_FTS5_MATCH),
+                        {
+                            "match": or_match,
+                            "tenant_id": str(tenant_uuid),
+                            "fetch": or_fetch,
+                        },
+                    )
+                ).fetchall()
             if not ranked:
                 return []
 
@@ -264,7 +381,15 @@ class SqlLexicalIndex:
             if row is None:
                 continue  # dropped by the tenant/collection fence (or stale mirror)
             results.append(self._chunk_from_row(row, score_by_chunk[chunk_id]))
-        return results
+        if used_or_fallback and len(results) > 1:
+            results.sort(
+                key=lambda ch: (
+                    -_distinct_term_matches(ch.text, search_tokens),
+                    -ch.score,
+                    ch.chunk_id,
+                )
+            )
+        return results[:fetch]
 
     async def _search_postgres(
         self,
@@ -276,11 +401,15 @@ class SqlLexicalIndex:
         """Single ranked query against the GIN-indexed tsvector expression.
 
         `websearch_to_tsquery` accepts arbitrary input safely and the tokens
-        handed to it are already sanitised by :func:`_fts_tokens`.
+        handed to it are already sanitised by :func:`_fts_tokens`. Substantive
+        tokens are tried with strict implicit-AND first; when zero rows match
+        and there are multiple terms, a single OR fallback runs against the
+        exact same GIN index so natural-language questions retain recall.
         """
+        search_tokens = _content_tokens(tokens)
         sql = postgres_search_statement(0 if collections is None else len(collections))
         params: dict[str, Any] = {
-            "query": " ".join(tokens),
+            "query": " ".join(search_tokens),
             "tenant_id": str(tenant_uuid),
             "fetch": fetch,
         }
@@ -288,7 +417,12 @@ class SqlLexicalIndex:
             params.update({f"c{i}": str(value) for i, value in enumerate(collections)})
         with self.db.sync_session.no_autoflush:
             rows = (await self.db.execute(text(sql), params)).fetchall()
-        return [
+            used_or_fallback = False
+            if not rows and len(search_tokens) >= 2:
+                used_or_fallback = True
+                or_params = {**params, "query": " OR ".join(search_tokens)}
+                rows = (await self.db.execute(text(sql), or_params)).fetchall()
+        results = [
             RetrievedChunk(
                 text=str(row.text),
                 score=float(row.score),
@@ -302,6 +436,15 @@ class SqlLexicalIndex:
             )
             for row in rows
         ]
+        if used_or_fallback and len(results) > 1:
+            results.sort(
+                key=lambda ch: (
+                    -_distinct_term_matches(ch.text, search_tokens),
+                    -ch.score,
+                    ch.chunk_id,
+                )
+            )
+        return results
 
     @staticmethod
     def _chunk_from_row(row: DocumentChunk, score: float) -> RetrievedChunk:

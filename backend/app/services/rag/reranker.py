@@ -62,6 +62,91 @@ _SCORE_PRECISION = 6
 
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
+_RERANK_STOPWORDS = frozenset(
+    {
+        "a",
+        "about",
+        "all",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "being",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "doc",
+        "document",
+        "documents",
+        "docx",
+        "does",
+        "file",
+        "files",
+        "for",
+        "from",
+        "give",
+        "had",
+        "has",
+        "have",
+        "her",
+        "here",
+        "his",
+        "how",
+        "in",
+        "is",
+        "it",
+        "its",
+        "json",
+        "many",
+        "md",
+        "me",
+        "much",
+        "my",
+        "not",
+        "of",
+        "on",
+        "or",
+        "our",
+        "pdf",
+        "please",
+        "present",
+        "said",
+        "say",
+        "says",
+        "should",
+        "show",
+        "some",
+        "tell",
+        "that",
+        "the",
+        "their",
+        "there",
+        "these",
+        "this",
+        "those",
+        "to",
+        "txt",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "your",
+    }
+)
+
 
 def _tokenize(text: str) -> list[str]:
     """NFKC-normalize, case-fold and split into unicode word tokens.
@@ -72,6 +157,54 @@ def _tokenize(text: str) -> list[str]:
     """
     normalized = unicodedata_normalize("NFKC", text).casefold()
     return _WORD_RE.findall(normalized)
+
+
+def _content_tokens(tokens: list[str]) -> list[str]:
+    """Remove stopwords so filler words never drown out topical relevance."""
+    filtered = [token for token in tokens if token not in _RERANK_STOPWORDS]
+    return filtered or tokens
+
+
+def _select_diverse_top_k(
+    scored: list[tuple[int, RetrievedChunk, float]], top_k: int
+) -> list[tuple[int, RetrievedChunk, float]]:
+    """Apply gentle per-document diversity across genuinely relevant documents.
+
+    Prevents a single long document from crowding out other strong matches
+    without letting near-zero noise chunks displace high-scoring hits.
+    """
+    if len(scored) <= top_k or top_k < 3:
+        return scored[:top_k]
+    top_score = scored[0][2]
+    if top_score <= 0:
+        return scored[:top_k]
+    qualifying_threshold = max(0.3, top_score * 0.4)
+    qualifying_docs = {
+        chunk.document_id
+        for _, chunk, score in scored
+        if score >= qualifying_threshold and chunk.document_id
+    }
+    if len(qualifying_docs) < 2:
+        return scored[:top_k]
+    per_doc_cap = 2 if len(qualifying_docs) >= 3 else max(2, (top_k + 1) // 2)
+    selected: list[tuple[int, RetrievedChunk, float]] = []
+    overflow: list[tuple[int, RetrievedChunk, float]] = []
+    counts: dict[str, int] = {}
+    for entry in scored:
+        doc_id = entry[1].document_id or ""
+        if doc_id and counts.get(doc_id, 0) >= per_doc_cap:
+            overflow.append(entry)
+            continue
+        selected.append(entry)
+        if doc_id:
+            counts[doc_id] = counts.get(doc_id, 0) + 1
+        if len(selected) >= top_k:
+            return selected
+    for entry in overflow:
+        selected.append(entry)
+        if len(selected) >= top_k:
+            break
+    return selected
 
 
 class HeuristicReranker:
@@ -92,7 +225,7 @@ class HeuristicReranker:
         if not chunks:
             return []
 
-        query_tokens = _tokenize(query)
+        query_tokens = _content_tokens(_tokenize(query))
         query_terms = set(query_tokens)
         query_bigrams = list(zip(query_tokens, query_tokens[1:], strict=False))
         query_phrase = " ".join(query_tokens)
@@ -110,8 +243,9 @@ class HeuristicReranker:
             scored.append((position, chunk, score))
 
         scored.sort(key=lambda item: (-item[2], -item[1].score, item[0]))
+        chosen = _select_diverse_top_k(scored, top_k)
         return [
-            replace(chunk, rerank_score=score) for _, chunk, score in scored[:top_k]
+            replace(chunk, rerank_score=score) for _, chunk, score in chosen
         ]
 
     # ------------------------------------------------------------- validation
@@ -160,10 +294,25 @@ class HeuristicReranker:
             if query_bigrams
             else 0.0
         )
-        filename_terms = set(_tokenize(chunk.filename))
-        filename = (
-            len(query_terms & filename_terms) / len(query_terms) if filename_terms else 0.0
+        filename_tokens = _tokenize(chunk.filename)
+        filename_terms = set(filename_tokens)
+        filename_compact = "".join(filename_tokens)
+        matched_filename = sum(
+            1
+            for term in query_terms
+            if term in filename_terms or (len(term) >= 6 and term in filename_compact)
         )
+        filename = matched_filename / len(query_terms) if filename_tokens else 0.0
+        if len(query_terms) >= 2 and filename_compact:
+            query_compact = "".join(query_phrase.split())
+            if len(query_compact) >= 6 and query_compact in filename_compact:
+                filename = max(filename, 1.0)
+            else:
+                for a, b in query_bigrams:
+                    compound = f"{a}{b}"
+                    if len(compound) >= 6 and compound in filename_compact:
+                        filename = max(filename, 0.85)
+                        break
         joined_chunk = " ".join(chunk_tokens)
         exact_phrase = (
             1.0 if f" {query_phrase} " in f" {joined_chunk} " else 0.0

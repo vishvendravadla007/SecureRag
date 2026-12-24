@@ -787,7 +787,7 @@ async def test_postgres_branch_binds_values_never_sql_text(monkeypatch):
     )
 
     assert results == []  # fake returns no rows; the assertion is the binding
-    assert len(fake.calls) == 1
+    assert len(fake.calls) == 2
     sql, params = fake.calls[0]
     assert "websearch_to_tsquery" in sql
     assert "AND collection_id IN (:c0, :c1)" in sql
@@ -798,8 +798,13 @@ async def test_postgres_branch_binds_values_never_sql_text(monkeypatch):
         "c0": col_a,
         "c1": col_b,
     }
+    # second call is the relaxed OR fallback over the same sanitized tokens
+    or_sql, or_params = fake.calls[1]
+    assert "websearch_to_tsquery" in or_sql
+    assert or_params == {**params, "query": "alpha OR beta OR gamma"}
     # no bound value leaks into the SQL text itself
     assert tenant not in sql and col_a not in sql and col_b not in sql
+    assert tenant not in or_sql and col_a not in or_sql and col_b not in or_sql
 
 
 async def test_postgres_branch_maps_rows_and_preserves_rank_order(monkeypatch):

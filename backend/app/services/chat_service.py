@@ -12,6 +12,8 @@ authenticated principal; the request body cannot influence retrieval scope.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import json
 import logging
 import re
@@ -33,9 +35,14 @@ from app.core.exceptions import (
     ServiceNotConfiguredError,
 )
 from app.core.identifiers import parse_uuid
-from app.core.permissions import Role
-from app.models import Collection, Conversation, Message, Tenant, User
-from app.repositories import CollectionRepository, ConversationRepository, UserRepository
+from app.core.permissions import Role, role_at_least
+from app.models import Collection, Conversation, Document, Message, Tenant, User
+from app.repositories import (
+    CollectionRepository,
+    ConversationRepository,
+    DocumentRepository,
+    UserRepository,
+)
 from app.schemas.chat import (
     ChatMessageOut,
     ConversationCreateIn,
@@ -51,6 +58,7 @@ from app.services.rag.answer import (
     bound_context,
     build_answer_cache_key,
     build_retrieval_cache_key,
+    normalize_cache_query,
     select_max_tokens,
 )
 from app.services.rag.base import RetrievedChunk, VectorStore
@@ -65,10 +73,64 @@ DEFAULT_TITLE = "New conversation"
 # retrieval size for one question — the same bound the context builder sends
 CHAT_TOP_K = 8
 MAX_MODEL_LENGTH = 80
+MAX_CATALOG_DOCS = 50
+MAX_HISTORY_MESSAGES = 6
 _CACHE_BLOCKED_TRUST = frozenset(
     {"RESTRICTED", "QUARANTINED", "REJECTED", "ANALYSIS_FAILED", "DELETING"}
 )
 _SENSITIVE_ANSWER_CLASSIFICATIONS = frozenset({"confidential", "restricted"})
+
+
+def _provider_extra_kwargs(
+    fn: Any, *, history: list[dict[str, str]], catalog: str
+) -> dict[str, Any]:
+    """Pass optional history/catalog kwargs only when the provider accepts them."""
+    extra: dict[str, Any] = {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return extra
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if history and (accepts_var_kw or "history" in params):
+        extra["history"] = history
+    if catalog and (accepts_var_kw or "catalog" in params):
+        extra["catalog"] = catalog
+    return extra
+
+
+def _is_follow_up_turn(question: str, history: list[dict[str, str]]) -> bool:
+    """True when ``history`` has any prior user prompt different from ``question``.
+
+    Only self-contained turns (empty history, or repeating the exact same user
+    question across every turn in ``history``) may read/write the global answer
+    cache, preventing a repeated follow-up like ``"What about its security?"``
+    from poisoning fresh conversations with stale context.
+    """
+    if not history:
+        return False
+    norm_q = normalize_cache_query(question)
+    prior_users = [
+        normalize_cache_query(m.get("content", ""))
+        for m in history
+        if m.get("role") == "user" and (m.get("content") or "").strip()
+    ]
+    return any(prev != norm_q for prev in prior_users)
+
+
+_CATALOG_INTENT_RE = re.compile(
+    r"\b(how\s+many|count|number\s+of|list|all|which|show|what)\b.{0,40}"
+    r"\b(doc|docs|document|documents|file|files|pdf|docx|txt|csv|json|md|collection|"
+    r"collections|upload|uploaded|processing|ready|failed|indexed|workspace)\b"
+    r"|\b(pdf|docx|txt|csv|processing|failed|uploaded|collections?)\b",
+    re.IGNORECASE,
+)
+
+
+def _needs_document_catalog(question: str, chunks: list[RetrievedChunk]) -> bool:
+    """Include workspace document metadata only when relevant or context is empty."""
+    if not chunks:
+        return True
+    return bool(_CATALOG_INTENT_RE.search(question or ""))
 
 
 def _split_validated_release_chunks(text: str, *, max_chunks: int = 4) -> list[str]:
@@ -155,6 +217,9 @@ class PreparedChatGeneration:
     cached_model: str = ""
     cached_token_count: int = 0
     cache_latency_ms: int = 0
+    catalog_context: str = ""
+    history: list[dict[str, str]] = field(default_factory=list)
+    history_dependent: bool = False
 
 
 def _sse_event(event: str, payload: dict[str, Any]) -> str:
@@ -495,6 +560,8 @@ class ChatService:
     ) -> bool:
         if self.cache is None or not prepared.answer_cache_key:
             return False
+        if prepared.history and prepared.history_dependent:
+            return False
         if not prepared.context or prepared.conflicted_docs or validated.has_conflicting_evidence:
             return False
         if not validated.claims or not all(
@@ -675,6 +742,7 @@ class ChatService:
             support_threshold=float(getattr(self.settings, "cleve_support_threshold", 0.45)),
             open_conflict_docs=set(prepared.conflicted_docs),
             doc_trust_statuses=prepared.doc_trust_statuses,
+            catalog_context=prepared.catalog_context,
         )
         correction_provider = (
             prepared.provider
@@ -694,6 +762,7 @@ class ChatService:
                 prepared.doc_trust_statuses,
                 prepared.conflicted_docs,
             ),
+            catalog_context=prepared.catalog_context,
         )
 
     async def _prepare_generation_context(
@@ -765,9 +834,37 @@ class ChatService:
             max_tokens=max_tokens_for_answer,
             collection_id=collection_id_str,
         )
-        lineage = ReleLineageService(self.db)
+        lineage = ReleLineageService(
+            self.db,
+            settings=self.settings,
+            vector_store=self.vector_store,
+            cache=self.cache,
+        )
+        history = await self._load_recent_history(
+            tenant=tenant,
+            user=user,
+            role=role,
+            conversation_id=conversation.id,
+            lineage=lineage,
+        )
+        history_dependent = _is_follow_up_turn(question, history)
+        # Only build the workspace document catalog eagerly when the question
+        # looks metadata/file-oriented (or if retrieval later returns empty).
+        catalog_context = (
+            await self._build_document_catalog(
+                tenant=tenant,
+                user=user,
+                role=role,
+                collection_id=conversation.collection_id,
+            )
+            if _CATALOG_INTENT_RE.search(question or "")
+            else ""
+        )
+        if catalog_context:
+            cat_digest = hashlib.sha256(catalog_context.encode("utf-8")).hexdigest()[:12]
+            answer_cache_key = f"{answer_cache_key}:cat={cat_digest}"
 
-        if self.cache is not None:
+        if self.cache is not None and not history_dependent:
             cached_ans = await self._try_get_cached_answer(
                 tenant=tenant,
                 user=user,
@@ -793,6 +890,9 @@ class ChatService:
                     cached_model=cached_ans.model_name,
                     cached_token_count=cached_ans.token_count,
                     cache_latency_ms=max(1, int((time.monotonic() - started) * 1000)),
+                    catalog_context=catalog_context,
+                    history=history,
+                    history_dependent=history_dependent,
                 )
 
         cached_ret = (
@@ -818,6 +918,15 @@ class ChatService:
             )
             if not ai_settings.reranking_enabled and hasattr(retriever, "reranker"):
                 retriever.reranker = None
+            elif hasattr(retriever, "rerank_top_k") and hasattr(
+                retriever, "_rerank_pool_limit"
+            ):
+                # Honor the tenant's configured retrieval_top_k in chat instead
+                # of silently clipping top-8 down to the default reranker_top_k=5.
+                retriever.rerank_top_k = max(
+                    int(retriever.rerank_top_k),
+                    min(top_k, int(retriever._rerank_pool_limit)),
+                )
             chunks = await retriever.retrieve(
                 query=question,
                 tenant_id=str(tenant.id),
@@ -873,6 +982,15 @@ class ChatService:
                     )
 
         context = bound_context(authorized_chunks)
+        if not catalog_context and _needs_document_catalog(question, context):
+            catalog_context = await self._build_document_catalog(
+                tenant=tenant,
+                user=user,
+                role=role,
+                collection_id=conversation.collection_id,
+            )
+            cat_digest = hashlib.sha256(catalog_context.encode("utf-8")).hexdigest()[:12]
+            answer_cache_key = f"{answer_cache_key}:cat={cat_digest}"
         collection_names = await self._collection_names(tenant, context)
         max_tokens = select_max_tokens(
             question, configured_max, has_context=bool(context)
@@ -890,6 +1008,9 @@ class ChatService:
             doc_classifications=doc_classifications,
             retrieval_cache_key=retrieval_cache_key,
             answer_cache_key=answer_cache_key,
+            catalog_context=catalog_context,
+            history=history,
+            history_dependent=history_dependent,
         )
 
     async def _verify_live_supporting_evidence(
@@ -951,6 +1072,19 @@ class ChatService:
                 "Access to one or more supporting documents was revoked during generation.",
                 status_code=403,
             )
+        if prepared.catalog_context:
+            live_catalog = await self._build_document_catalog(
+                tenant=tenant,
+                user=user,
+                role=prepared.role,
+                collection_id=prepared.conversation.collection_id,
+            )
+            if live_catalog != prepared.catalog_context:
+                raise AppError(
+                    "DOCUMENT_EVIDENCE_STALE",
+                    "Workspace document catalog changed during generation. Please retry.",
+                    status_code=409,
+                )
 
     async def _persist_validated_turn(
         self,
@@ -1246,11 +1380,15 @@ class ChatService:
         try:
             stream_fn = getattr(provider, "stream", None)
             if callable(stream_fn):
+                extra_kwargs = _provider_extra_kwargs(
+                    stream_fn, history=prepared.history, catalog=prepared.catalog_context
+                )
                 stream_iter = stream_fn(
                     system=SYSTEM_PROMPT,
                     prompt=question,
                     context=prepared.context,
                     max_tokens=prepared.max_tokens,
+                    **extra_kwargs,
                 )
                 try:
                     async for chunk in stream_iter:
@@ -1271,11 +1409,17 @@ class ChatService:
                     if callable(aclose_fn):
                         await aclose_fn()
             else:
+                extra_kwargs = _provider_extra_kwargs(
+                    provider.generate,
+                    history=prepared.history,
+                    catalog=prepared.catalog_context,
+                )
                 result = await provider.generate(
                     system=SYSTEM_PROMPT,
                     prompt=question,
                     context=prepared.context,
                     max_tokens=prepared.max_tokens,
+                    **extra_kwargs,
                 )
                 if is_disconnected is not None and await is_disconnected():
                     await self.db.rollback()
@@ -1433,11 +1577,17 @@ class ChatService:
             return (msg, prepared.context, False, cached)
 
         try:
+            extra_kwargs = _provider_extra_kwargs(
+                prepared.provider.generate,
+                history=prepared.history,
+                catalog=prepared.catalog_context,
+            )
             result = await prepared.provider.generate(
                 system=SYSTEM_PROMPT,
                 prompt=question,
                 context=prepared.context,
                 max_tokens=prepared.max_tokens,
+                **extra_kwargs,
             )
         except AppError:
             raise
@@ -1474,6 +1624,103 @@ class ChatService:
             (bool(prepared.conflicted_docs) or validated.has_conflicting_evidence),
             validated,
         )
+
+    async def _build_document_catalog(
+        self,
+        *,
+        tenant: Tenant,
+        user: User,
+        role: Role,
+        collection_id: uuid.UUID | None,
+    ) -> str:
+        """Build a tenant- and permission-scoped summary of authorized documents."""
+        stmt = (
+            select(
+                Document.name,
+                Document.file_type,
+                Document.status,
+                Document.page_count,
+                Collection.name,
+            )
+            .outerjoin(Collection, Document.collection_id == Collection.id)
+            .where(
+                Document.tenant_id == tenant.id,
+                DocumentRepository.not_revoked_clause(user.id),
+                DocumentRepository.not_blocked_by_kbpde_clause(),
+            )
+        )
+        if not role_at_least(role, Role.ADMIN):
+            stmt = stmt.where(DocumentRepository.visibility_clause(user.id, role.value))
+        if collection_id is not None:
+            stmt = stmt.where(Document.collection_id == collection_id)
+        rows = (await self.db.execute(stmt.order_by(Document.created_at.desc()))).all()
+        if not rows:
+            return "Total authorized documents: 0."
+
+        counts: dict[str, int] = {}
+        for _, _, doc_status, _, _ in rows:
+            key = str(doc_status or "unknown").lower()
+            counts[key] = counts.get(key, 0) + 1
+        summary_parts = [f"{k}: {v}" for k, v in sorted(counts.items())]
+        lines = [
+            f"Total authorized documents: {len(rows)} ({', '.join(summary_parts)})."
+        ]
+        for doc_name, file_type, doc_status, page_count, col_name in rows[:MAX_CATALOG_DOCS]:
+            col_label = col_name or "Unfiled"
+            lines.append(
+                f"- {doc_name} (type={file_type}, status={doc_status}, "
+                f"pages={int(page_count or 0)}, collection={col_label})"
+            )
+        if len(rows) > MAX_CATALOG_DOCS:
+            lines.append(f"... and {len(rows) - MAX_CATALOG_DOCS} more authorized document(s).")
+        return "\n".join(lines)
+
+    async def _load_recent_history(
+        self,
+        *,
+        tenant: Tenant,
+        user: User,
+        role: Role,
+        conversation_id: uuid.UUID,
+        lineage: ReleLineageService,
+    ) -> list[dict[str, str]]:
+        """Load recent authorized turns so revoked content can never enter LLM context."""
+        rows = list(
+            (
+                await self.db.execute(
+                    select(Message)
+                    .where(Message.conversation_id == conversation_id)
+                    .order_by(Message.created_at.desc())
+                    .limit(MAX_HISTORY_MESSAGES)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            return []
+        authorized = await lineage.authorize_messages(
+            tenant=tenant,
+            user=user,
+            role=role,
+            messages=rows,
+        )
+        turns: list[dict[str, str]] = []
+        for msg in authorized:
+            if msg.role not in {"user", "assistant"}:
+                continue
+            if msg.role == "assistant" and (
+                msg.revalidation_required or (msg.revoked_citation_count or 0) > 0
+            ):
+                # Also drop the immediately preceding question so a revoked Q/A
+                # pair never leaves dangling consecutive user turns.
+                if turns and turns[-1]["role"] == "user":
+                    turns.pop()
+                continue
+            text_val = (msg.content or "").strip()
+            if text_val:
+                turns.append({"role": msg.role, "content": text_val[:1200]})
+        return turns
 
     async def _collection_names(
         self, tenant: Tenant, context: list[RetrievedChunk]

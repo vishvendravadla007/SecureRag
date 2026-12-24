@@ -57,7 +57,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError, AuthorizationError
 from app.core.permissions import Role, role_at_least
-from app.models import Document
+from app.models import Document, DocumentChunk
 from app.repositories import DocumentRepository, UserRepository
 from app.services.rag.base import (
     EmbeddingService,
@@ -171,6 +171,20 @@ def _recompute_source_ranks(candidates: list[_FusedCandidate]) -> list[_FusedCan
         )
         for candidate in candidates
     ]
+
+
+def _merge_preserving_order(
+    primary: list[RetrievedChunk], secondary: list[RetrievedChunk]
+) -> list[RetrievedChunk]:
+    """Prepend filename-matched chunks without duplicating existing chunk ids."""
+    seen: set[str] = set()
+    merged: list[RetrievedChunk] = []
+    for chunk in (*primary, *secondary):
+        if chunk.chunk_id in seen:
+            continue
+        seen.add(chunk.chunk_id)
+        merged.append(chunk)
+    return merged
 
 
 def _rrf_fuse(candidates: list[_FusedCandidate]) -> list[_FusedCandidate]:
@@ -490,6 +504,18 @@ class TenantScopedRetriever:
             ) from exc
 
         # deduplicate BEFORE authorization: one choke point over the union
+        filename_candidates = await self._filename_candidates(
+            query=query,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            role=role,
+            collection_ids=collection_ids,
+        )
+        if filename_candidates:
+            # Keep strong lexical hits ahead of filename leads and cap to fetch.
+            lexical_candidates = _merge_preserving_order(
+                lexical_candidates, filename_candidates
+            )[:fetch]
         union = _union_candidates(vector_candidates, lexical_candidates)
         visible = await self._visible_document_ids(
             tenant_id=tenant_id,
@@ -510,6 +536,126 @@ class TenantScopedRetriever:
         # the existing _rerank applies _rerank_pool_limit (40) and top_k;
         # rerank_score behavior is unchanged
         return await self._rerank(query=query, chunks=chunks, top_k=top_k)
+
+    async def _filename_candidates(
+        self,
+        *,
+        query: str,
+        tenant_id: str,
+        user_id: str,
+        role: Role,
+        collection_ids: list[str] | None,
+    ) -> list[RetrievedChunk]:
+        """Boost leading chunks of authorized documents whose filename matches the query.
+
+        Handles queries like ``"what does secure rag docx says"`` matching
+        ``SecureRAG Demo Document.txt`` or ``"title of omnirag"`` surfacing
+        chunk 0 of ``omni paper.docx`` while staying strictly tenant- and
+        permission-scoped. Always returns ``[]`` on malformed ids or misses.
+        """
+        from app.services.rag.lexical import _LEXICAL_STOPWORDS, _fts_tokens
+
+        raw_tokens = _fts_tokens(query)
+        terms = [
+            tok.casefold()
+            for tok in raw_tokens
+            if len(tok) >= 3 and tok.casefold() not in _LEXICAL_STOPWORDS
+        ]
+        if not terms:
+            return []
+        compounds = [
+            f"{terms[i]}{terms[i + 1]}"
+            for i in range(len(terms) - 1)
+            if len(terms[i]) + len(terms[i + 1]) >= 5
+        ]
+        match_keys = list(dict.fromkeys([*compounds, *terms]))
+        try:
+            tenant_uuid = uuid.UUID(str(tenant_id))
+            user_uuid = uuid.UUID(str(user_id))
+            col_uuids = (
+                [uuid.UUID(str(cid)) for cid in collection_ids]
+                if collection_ids
+                else None
+            )
+        except ValueError:
+            return []
+
+        try:
+            with self.db.sync_session.no_autoflush:
+                doc_stmt = select(Document.id, Document.name).where(
+                    Document.tenant_id == tenant_uuid,
+                    Document.status == "ready",
+                    DocumentRepository.not_revoked_clause(user_uuid),
+                    DocumentRepository.not_blocked_by_kbpde_clause(),
+                )
+                if not role_at_least(role, Role.ADMIN):
+                    doc_stmt = doc_stmt.where(
+                        DocumentRepository.visibility_clause(user_uuid, role.value)
+                    )
+                if col_uuids:
+                    doc_stmt = doc_stmt.where(Document.collection_id.in_(col_uuids))
+                doc_stmt = doc_stmt.order_by(Document.created_at.desc()).limit(200)
+                docs = (await self.db.execute(doc_stmt)).all()
+                if not docs:
+                    return []
+
+                scored_docs: list[tuple[int, uuid.UUID]] = []
+                for doc_id, doc_name in docs:
+                    name_tokens = _fts_tokens(doc_name or "")
+                    name_lower = {tok.casefold() for tok in name_tokens}
+                    name_compact = "".join(tok.casefold() for tok in name_tokens)
+                    hits = sum(
+                        1
+                        for key in match_keys
+                        if key in name_lower or (len(key) >= 6 and key in name_compact)
+                    )
+                    if hits > 0:
+                        scored_docs.append((hits, doc_id))
+                if not scored_docs:
+                    return []
+                scored_docs.sort(key=lambda item: -item[0])
+                top_doc_ids = [doc_id for _, doc_id in scored_docs[:3]]
+
+                chunk_stmt = (
+                    select(DocumentChunk)
+                    .where(
+                        DocumentChunk.tenant_id == tenant_uuid,
+                        DocumentChunk.document_id.in_(top_doc_ids),
+                        DocumentChunk.chunk_index < 2,
+                    )
+                    .order_by(
+                        DocumentChunk.document_id.asc(),
+                        DocumentChunk.chunk_index.asc(),
+                    )
+                )
+                rows = (await self.db.execute(chunk_stmt)).scalars().all()
+        except Exception:  # noqa: BLE001 - optional boost must never break retrieval
+            logger.debug("Filename candidate boost skipped", exc_info=True)
+            return []
+
+        per_doc: dict[uuid.UUID, list[DocumentChunk]] = {}
+        for row in rows:
+            bucket = per_doc.setdefault(row.document_id, [])
+            if len(bucket) < 2:
+                bucket.append(row)
+
+        results: list[RetrievedChunk] = []
+        for rank_idx, doc_id in enumerate(top_doc_ids):
+            for ch in per_doc.get(doc_id, []):
+                results.append(
+                    RetrievedChunk(
+                        text=ch.text,
+                        score=max(0.1, 1.0 - rank_idx * 0.1),
+                        document_id=str(ch.document_id),
+                        collection_id=str(ch.collection_id) if ch.collection_id else None,
+                        page_number=ch.page,
+                        quote=ch.text[:200],
+                        chunk_id=ch.chunk_id,
+                        filename=ch.filename,
+                        metadata={"chunk_index": ch.chunk_index},
+                    )
+                )
+        return results
 
     def _require_lexical_index(self) -> None:
         """Hybrid mode must never silently degrade to vector-only retrieval."""

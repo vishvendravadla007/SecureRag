@@ -103,6 +103,7 @@ class Settings(BaseSettings):
     storage_access_key_id: str = Field(default="", repr=False)
     storage_secret_access_key: str = Field(default="", repr=False)
     storage_timeout_seconds: float = Field(default=30.0, ge=1, le=300)
+    ingestion_timeout_seconds: float = Field(default=90.0, ge=5, le=600)
     max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024)
     llm_provider: str = ""
     llm_api_key: str = Field(default="", repr=False)

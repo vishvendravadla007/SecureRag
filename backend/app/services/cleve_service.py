@@ -172,6 +172,150 @@ def worst_trust_status(statuses: list[str]) -> str:
     return max(statuses, key=lambda s: _TRUST_RANK.get(str(s).upper(), 1))
 
 
+_CATALOG_CUE_RE = re.compile(
+    r"\b(documents?|files?|collections?|ready|processing|failed|uploaded|indexed|"
+    r"pages?|status|authorized|workspace)\b",
+    re.IGNORECASE,
+)
+_CATALOG_TOTAL_RE = re.compile(
+    r"Total authorized documents:\s*(\d+)(?:\s*\(([^)]*)\))?",
+    re.IGNORECASE,
+)
+_CATALOG_STATUS_COUNT_RE = re.compile(r"([a-z_]+)\s*:\s*(\d+)", re.IGNORECASE)
+_CATALOG_LINE_RE = re.compile(
+    r"^-\s+(.+?)\s+\(type=([^,]+),\s*status=([^,]+),\s*pages=(\d+),\s*collection=([^)]+)\)$",
+    re.MULTILINE,
+)
+_CLAIM_STATUS_COUNT_RE = re.compile(
+    r"\b(\d+)\s+(?:authorized\s+|total\s+)?(documents?|docs?|files?|ready|processing|failed)\b",
+    re.IGNORECASE,
+)
+
+
+def _matches_authorized_catalog(
+    claim_text: str, claim_terms: set[str], claim_nums: set[str], catalog_context: str
+) -> bool:
+    """Return True only when a metadata claim is strictly supported by the catalog.
+
+    Guards against loose bag-of-numbers matching: explicit status/document
+    counts (e.g. ``"4 ready"``, ``"7 documents"``) must match parsed catalog
+    totals rather than unrelated numbers embedded in filenames like ``unit 3.pdf``.
+    """
+    if not catalog_context or not catalog_context.strip():
+        return False
+    if not _CATALOG_CUE_RE.search(claim_text or ""):
+        return False
+
+    total_match = _CATALOG_TOTAL_RE.search(catalog_context)
+    total_count: int | None = int(total_match.group(1)) if total_match else None
+    status_counts: dict[str, int] = {}
+    if total_match and total_match.group(2):
+        for key, val in _CATALOG_STATUS_COUNT_RE.findall(total_match.group(2)):
+            status_counts[key.lower()] = int(val)
+
+    structured_terms: set[str] = set()
+    allowed_nums: set[str] = set()
+    if total_count is not None:
+        allowed_nums.add(str(total_count))
+    for k, v in status_counts.items():
+        structured_terms.add(k)
+        allowed_nums.add(str(v))
+    for name, ftype, status, pages, col_name in _CATALOG_LINE_RE.findall(catalog_context):
+        structured_terms |= _terms(name)
+        structured_terms |= _terms(ftype)
+        structured_terms.add(status.strip().lower())
+        structured_terms |= _terms(col_name)
+        # Only add page counts verbatim when claim explicitly mentions page(s).
+        if re.search(r"\bpages?\b", claim_text or "", re.IGNORECASE):
+            allowed_nums.add(pages)
+        # Allow numbers that actually appear inside a filename only when named.
+        name_lower = name.lower()
+        if name_lower in (claim_text or "").lower():
+            allowed_nums |= _numbers(name)
+
+    for num_str, label in _CLAIM_STATUS_COUNT_RE.findall(claim_text or ""):
+        label_l = label.lower()
+        num_val = int(num_str)
+        if label_l in {"document", "documents", "doc", "docs", "file", "files"}:
+            if total_count is not None and num_val != total_count:
+                # Allow subset counts only when equal to a known status count.
+                if num_val not in status_counts.values():
+                    return False
+        elif label_l in status_counts:
+            if num_val != status_counts[label_l]:
+                return False
+        elif status_counts:
+            return False
+
+    meta_terms = frozenset(
+        {
+            "total",
+            "collection",
+            "collections",
+            "ready",
+            "processing",
+            "failed",
+            "indexed",
+            "page",
+            "pages",
+            "file",
+            "files",
+            "doc",
+            "docs",
+            "document",
+            "documents",
+            "docx",
+            "pdf",
+            "txt",
+            "csv",
+            "json",
+            "md",
+            "markdown",
+            "type",
+            "types",
+            "status",
+            "currently",
+            "present",
+            "count",
+            "listed",
+            "uploaded",
+            "available",
+            "workspace",
+            "authorized",
+            "include",
+            "includes",
+            "including",
+            "named",
+            "called",
+            "has",
+            "have",
+            "there",
+            "in",
+            "on",
+            "at",
+            "of",
+            "to",
+            "by",
+            "as",
+            "an",
+            "is",
+            "no",
+        }
+    )
+    allowed_terms = structured_terms | meta_terms
+    if claim_nums and not claim_nums.issubset(allowed_nums):
+        return False
+    if not claim_terms:
+        return bool(claim_nums)
+    non_meta = claim_terms - meta_terms
+    if non_meta and not (non_meta & structured_terms):
+        return False
+    if not non_meta and not claim_nums:
+        return False
+    coverage = len(claim_terms & allowed_terms) / len(claim_terms)
+    return coverage >= 0.85
+
+
 def verify_claim_against_chunks(
     *,
     claim_index: int,
@@ -181,6 +325,7 @@ def verify_claim_against_chunks(
     support_threshold: float = 0.65,
     open_conflict_doc_ids: set[str] | None = None,
     doc_trust_statuses: dict[str, str] | None = None,
+    catalog_context: str = "",
 ) -> ClaimVerificationResult:
     """Verify one factual claim against authorized retrieved chunks.
 
@@ -214,6 +359,18 @@ def verify_claim_against_chunks(
         )
 
     if not chunks:
+        if not markers and _matches_authorized_catalog(
+            stripped_no_markers, claim_terms, claim_nums, catalog_context
+        ):
+            return ClaimVerificationResult(
+                claim_index=claim_index,
+                claim_text=claim_text,
+                markers=[],
+                cleve_status="SUPPORTED",
+                verification_score=0.9,
+                explanation="Verified against authorized workspace document catalog metadata.",
+                evidence_trust_status="VERIFIED",
+            )
         return ClaimVerificationResult(
             claim_index=claim_index,
             claim_text=claim_text,
@@ -383,6 +540,19 @@ def verify_claim_against_chunks(
             supporting_chunk_indices=supporting_indices or [best_idx],
         )
 
+    if not markers and best_cov < 0.4 and _matches_authorized_catalog(
+        stripped_no_markers, claim_terms, claim_nums, catalog_context
+    ):
+        return ClaimVerificationResult(
+            claim_index=claim_index,
+            claim_text=claim_text,
+            markers=[],
+            cleve_status="SUPPORTED",
+            verification_score=0.9,
+            explanation="Verified against authorized workspace document catalog metadata.",
+            evidence_trust_status="VERIFIED",
+        )
+
     return ClaimVerificationResult(
         claim_index=claim_index,
         claim_text=claim_text,
@@ -483,6 +653,7 @@ class CleveService:
         provider: Any | None = None,
         max_tokens: int = 1024,
         preloaded_context: tuple[dict[str, int], dict[str, str], set[str]] | None = None,
+        catalog_context: str = "",
     ) -> ValidatedAnswerResult:
         """Verify draft claims against authorized chunks; allow at most 1 regeneration."""
         if preloaded_context is not None:
@@ -504,6 +675,7 @@ class CleveService:
             support_threshold=support_threshold,
             open_conflict_docs=open_conflict_docs,
             doc_trust_statuses=doc_trust_statuses,
+            catalog_context=catalog_context,
         )
 
         regen_attempts = 0
@@ -531,6 +703,7 @@ class CleveService:
                         support_threshold=support_threshold,
                         open_conflict_docs=open_conflict_docs,
                         doc_trust_statuses=doc_trust_statuses,
+                        catalog_context=catalog_context,
                     )
                     # Only replace draft if regeneration reduced severe failures; never loop.
                     severe_before = sum(
@@ -597,6 +770,7 @@ class CleveService:
         support_threshold: float,
         open_conflict_docs: set[str],
         doc_trust_statuses: dict[str, str],
+        catalog_context: str = "",
     ) -> list[ClaimVerificationResult]:
         extracted = extract_claims_with_markers(text)
         return [
@@ -608,6 +782,7 @@ class CleveService:
                 support_threshold=support_threshold,
                 open_conflict_doc_ids=open_conflict_docs,
                 doc_trust_statuses=doc_trust_statuses,
+                catalog_context=catalog_context,
             )
             for idx, (claim_text, markers) in enumerate(extracted, start=1)
         ]

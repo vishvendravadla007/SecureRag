@@ -7,11 +7,18 @@ authenticated caller in the pipeline, never from the file itself.
 
 from __future__ import annotations
 
+import asyncio
 import io
+import logging
 import re
 
 from app.core.exceptions import AppError
 from app.services.rag.base import ProcessedChunk
+
+logger = logging.getLogger("securerag.processor")
+
+MAX_PDF_PAGES = 500
+MAX_EXTRACTED_CHARS = 2_000_000
 
 # extension → handler
 PLAIN_TEXT_EXTENSIONS = {"txt", "md", "markdown", "csv", "tsv", "log", "json", "yaml", "yml"}
@@ -109,6 +116,9 @@ class FileDocumentProcessor:
 
     # -------------------------------------------------------------------- pdf
     async def _pdf_pages(self, content: bytes) -> list[tuple[int, str]]:
+        return await asyncio.to_thread(self._pdf_pages_sync, content)
+
+    def _pdf_pages_sync(self, content: bytes) -> list[tuple[int, str]]:
         try:
             from pypdf import PdfReader
         except ImportError as exc:  # pragma: no cover - dependency is pinned
@@ -117,10 +127,56 @@ class FileDocumentProcessor:
             ) from exc
         try:
             reader = PdfReader(io.BytesIO(content))
-            return [
-                (index + 1, page.extract_text() or "")
-                for index, page in enumerate(reader.pages)
-            ]
+            if getattr(reader, "is_encrypted", False):
+                decrypt_ok = False
+                try:
+                    decrypt_ok = bool(reader.decrypt(""))
+                except Exception:  # noqa: BLE001 - treat decryption error as locked
+                    decrypt_ok = False
+                if not decrypt_ok:
+                    raise AppError(
+                        "DOCUMENT_UNREADABLE",
+                        "The PDF is password protected and cannot be indexed.",
+                    )
+            if len(reader.pages) > MAX_PDF_PAGES:
+                logger.warning(
+                    "PDF has %d pages; indexing first %d pages only",
+                    len(reader.pages),
+                    MAX_PDF_PAGES,
+                )
+            total_pages = min(len(reader.pages), MAX_PDF_PAGES)
+            pages: list[tuple[int, str]] = []
+            extracted_chars = 0
+            failed_pages = 0
+            truncated_chars = False
+            for index in range(total_pages):
+                try:
+                    text = reader.pages[index].extract_text() or ""
+                except Exception:  # noqa: BLE001 - skip isolated bad page safely
+                    failed_pages += 1
+                    logger.warning("PDF page %d extraction failed", index + 1)
+                    continue
+                if text:
+                    remaining = MAX_EXTRACTED_CHARS - extracted_chars
+                    if remaining <= 0:
+                        truncated_chars = True
+                        break
+                    if len(text) > remaining:
+                        text = text[:remaining]
+                        truncated_chars = True
+                    extracted_chars += len(text)
+                pages.append((index + 1, text))
+            if truncated_chars:
+                logger.warning(
+                    "PDF text truncated at %d characters during indexing",
+                    MAX_EXTRACTED_CHARS,
+                )
+            if total_pages > 0 and failed_pages == total_pages:
+                raise AppError(
+                    "DOCUMENT_UNREADABLE",
+                    "The PDF could not be read. It may be corrupted or password protected.",
+                )
+            return pages
         except AppError:
             raise
         except Exception as exc:
@@ -131,6 +187,9 @@ class FileDocumentProcessor:
 
     # ------------------------------------------------------------------- docx
     async def _docx_pages(self, content: bytes) -> list[tuple[int, str]]:
+        return await asyncio.to_thread(self._docx_pages_sync, content)
+
+    def _docx_pages_sync(self, content: bytes) -> list[tuple[int, str]]:
         try:
             import docx  # python-docx
         except ImportError as exc:  # pragma: no cover - dependency is pinned
@@ -144,10 +203,25 @@ class FileDocumentProcessor:
                 "DOCUMENT_UNREADABLE",
                 "The DOCX file could not be read. It may be corrupted.",
             ) from exc
+        blocks = self._docx_blocks(document)
+        core_title = (getattr(document.core_properties, "title", None) or "").strip()
+        is_generic_title = bool(
+            re.fullmatch(
+                r"(?:document\s*\d*|untitled.*|microsoft word(?:\s*-.*)?|word document)",
+                core_title,
+                re.IGNORECASE,
+            )
+        )
+        if (
+            len(core_title) >= 3
+            and not is_generic_title
+            and (not blocks or core_title.casefold() not in blocks[0].casefold())
+        ):
+            blocks.insert(0, f"Title: {core_title}")
         # Walk the body in document order so paragraphs and tables keep their
         # relative position. ``document.paragraphs`` alone silently drops
         # table-only documents (and all table content).
-        return [(1, "\n\n".join(self._docx_blocks(document)))]
+        return [(1, "\n\n".join(blocks))]
 
     def _docx_blocks(self, document) -> list[str]:
         from docx.oxml.ns import qn

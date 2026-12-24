@@ -10,6 +10,7 @@ membership's id — never anything sent by the client.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import uuid
@@ -580,53 +581,52 @@ class DocumentService:
             )
 
         try:
-            result = await pipeline.ingest(
-                tenant_id=str(tenant.id),
-                document_id=str(document.id),
-                collection_id=str(document.collection_id) if document.collection_id else None,
-                file_name=file_name,
-                content=content,
-                document_meta={
-                    "name": document.name,
-                    "classification": document.classification,
-                    "created_by": str(document.created_by) if document.created_by else None,
-                    "access": await self._access_scope(document),
-                },
-                pre_index_hook=_pre_index_hook,
+            # Note: asyncio.wait_for returns INGESTION_TIMEOUT promptly, though
+            # an already-running asyncio.to_thread parser cannot be force-killed
+            # in-process (full hard kill requires a separate subprocess).
+            timeout_seconds = float(self.settings.ingestion_timeout_seconds)
+            result = await asyncio.wait_for(
+                pipeline.ingest(
+                    tenant_id=str(tenant.id),
+                    document_id=str(document.id),
+                    collection_id=str(document.collection_id) if document.collection_id else None,
+                    file_name=file_name,
+                    content=content,
+                    document_meta={
+                        "name": document.name,
+                        "classification": document.classification,
+                        "created_by": str(document.created_by) if document.created_by else None,
+                        "access": await self._access_scope(document),
+                    },
+                    pre_index_hook=_pre_index_hook,
+                ),
+                timeout=max(5.0, timeout_seconds),
             )
-        except Exception as exc:  # noqa: BLE001 - failure must never leave a fake "ready"
-            # FIRST operation: discard everything staged since commit #1 — the
-            # flush-only lexical rows (and their removal of a previous version)
-            # must not survive a failed ingestion
-            await self.db.rollback()
-            reason = self._safe_reason(exc)
-            # rollback expires loaded instances and an async session cannot
-            # lazy-load them → refresh everything this path still touches
-            await self.db.refresh(document)
-            await self.db.refresh(user)
-            await self.db.refresh(tenant)
-            # rollback restores rows committed by an earlier successful ingest;
-            # delete them so a failed document never leaves stale lexical
-            # content searchable (this DELETE commits together with the
-            # failed status below — deterministic compensation)
-            await self.lexical_index.delete_document(
-                tenant_id=str(tenant.id), document_id=str(document.id)
-            )
-            document.status = "failed"
-            await self.audit.log(
-                user=user,
+        except TimeoutError:
+            await self._mark_ingestion_failed(
+                document=document,
                 tenant=tenant,
-                action="INGESTION_FAILED",
-                resource_type="document",
-                resource_id=document.id,
-                resource_label=document.name,
-                status="failure",
+                user=user,
+                exc=AppError(
+                    "INGESTION_TIMEOUT",
+                    "Document processing timed out before indexing completed.",
+                    status_code=504,
+                ),
                 ip_address=ip_address,
                 user_agent=user_agent,
-                metadata={"error": reason},
+                log_prefix="Ingestion timed out",
             )
-            await self.db.commit()
-            logger.warning("Ingestion failed for document %s: %s", document.id, reason)
+            return
+        except Exception as exc:  # noqa: BLE001 - failure must never leave a fake "ready"
+            await self._mark_ingestion_failed(
+                document=document,
+                tenant=tenant,
+                user=user,
+                exc=exc,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                log_prefix="Ingestion failed",
+            )
             return
 
         document.status = "ready"
@@ -650,6 +650,42 @@ class DocumentService:
                 document_id=str(document.id),
             )
             await self.cache.invalidate_tenant(tenant_id=str(tenant.id))
+
+    async def _mark_ingestion_failed(
+        self,
+        *,
+        document: Document,
+        tenant: Tenant,
+        user: User,
+        exc: Exception,
+        ip_address: str | None,
+        user_agent: str | None,
+        log_prefix: str = "Ingestion failed",
+    ) -> None:
+        """Roll back staged ingestion writes, purge stale lexical rows, and record failure."""
+        await self.db.rollback()
+        reason = self._safe_reason(exc)
+        await self.db.refresh(document)
+        await self.db.refresh(user)
+        await self.db.refresh(tenant)
+        await self.lexical_index.delete_document(
+            tenant_id=str(tenant.id), document_id=str(document.id)
+        )
+        document.status = "failed"
+        await self.audit.log(
+            user=user,
+            tenant=tenant,
+            action="INGESTION_FAILED",
+            resource_type="document",
+            resource_id=document.id,
+            resource_label=document.name,
+            status="failure",
+            ip_address=ip_address,
+            user_agent=user_agent,
+            metadata={"error": reason},
+        )
+        await self.db.commit()
+        logger.warning("%s for document %s: %s", log_prefix, document.id, reason)
 
     async def _access_scope(self, document: Document) -> str:
         """Payload metadata for retrieval-time authorization (advisory)."""
