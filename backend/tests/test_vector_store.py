@@ -112,7 +112,138 @@ def test_payload_indexes_skip_fields_already_indexed(store):
     client = _Client()
     store._client = client
     store._ensure_payload_indexes()
-    assert client.created == ["document_id"]
+    assert client.created == ["document_id", "revoked_user_ids"]
+
+
+async def test_search_with_exclude_user_id_ensures_revocation_index_once(embedder):
+    """Pre-existing collections missing revoked_user_ids get indexed before querying."""
+    store = QdrantVectorStore(url=":memory:", collection="legacy_chunks")
+    store._client.create_collection(
+        collection_name="legacy_chunks",
+        vectors_config=models.VectorParams(size=DIMENSION, distance=models.Distance.COSINE),
+    )
+    vec = (await embedder.embed_documents(["legacy document text"]))[0]
+    store._client.upsert(
+        collection_name="legacy_chunks",
+        points=[
+            models.PointStruct(
+                id=str(uuid.uuid4()),
+                vector=vec,
+                payload=payload(
+                    tenant_id="tenant-a",
+                    document_id="doc-legacy",
+                    text="legacy document text",
+                ),
+            )
+        ],
+        wait=True,
+    )
+
+    state = {"indexed": False, "create_calls": 0, "query_calls": 0}
+    orig_get = store._client.get_collection
+    orig_create = store._client.create_payload_index
+    orig_query = store._client.query_points
+
+    def fake_get(collection_name):
+        info = orig_get(collection_name)
+        if not state["indexed"] and isinstance(info.payload_schema, dict):
+            info.payload_schema.pop("revoked_user_ids", None)
+        return info
+
+    def fake_create(**kwargs):
+        state["create_calls"] += 1
+        if kwargs["field_name"] == "revoked_user_ids":
+            state["indexed"] = True
+        return orig_create(**kwargs)
+
+    def fake_query(**kwargs):
+        state["query_calls"] += 1
+        if not state["indexed"]:
+            raise UnexpectedResponse(
+                status_code=400,
+                reason_phrase="Bad Request",
+                content=(
+                    b'Index required but not found for "revoked_user_ids" '
+                    b"of one of the following types: [keyword]."
+                ),
+                headers=Headers(),
+            )
+        return orig_query(**kwargs)
+
+    store._client.get_collection = fake_get
+    store._client.create_payload_index = fake_create
+    store._client.query_points = fake_query
+
+    q = await embedder.embed_query("legacy document")
+    res1 = await store.search(
+        vector=q, tenant_id="tenant-a", exclude_user_id="user-1", top_k=5
+    )
+    assert [r.document_id for r in res1] == ["doc-legacy"]
+    assert state["create_calls"] == 1
+    assert state["query_calls"] == 1
+
+    # Second search reuses the cached flag instead of recreating the index.
+    res2 = await store.search(
+        vector=q, tenant_id="tenant-a", exclude_user_id="user-1", top_k=5
+    )
+    assert [r.document_id for r in res2] == ["doc-legacy"]
+    assert state["create_calls"] == 1
+    assert state["query_calls"] == 2
+
+
+async def test_search_retries_once_when_qdrant_reports_missing_revoked_index(embedder):
+    """If the index disappears after caching, search recreates it and retries."""
+    store = QdrantVectorStore(url=":memory:", collection="recreated_chunks")
+    await index(store, embedder, "tenant-a", "doc-a", ["retried document text"])
+    store._revocation_index_ensured = True
+
+    state = {"created": 0, "queries": 0, "saw_must_not_on_retry": False}
+    orig_get = store._client.get_collection
+    orig_create = store._client.create_payload_index
+    orig_query = store._client.query_points
+
+    def fake_get(collection_name):
+        info = orig_get(collection_name)
+        if state["created"] == 0 and isinstance(info.payload_schema, dict):
+            info.payload_schema.pop("revoked_user_ids", None)
+        return info
+
+    def fake_create(**kwargs):
+        state["created"] += 1
+        return orig_create(**kwargs)
+
+    def fake_query(**kwargs):
+        state["queries"] += 1
+        if state["queries"] == 1:
+            raise UnexpectedResponse(
+                status_code=400,
+                reason_phrase="Bad Request",
+                content=(
+                    b'Index required but not found for "revoked_user_ids" '
+                    b"of one of the following types: [keyword]."
+                ),
+                headers=Headers(),
+            )
+        flt = kwargs.get("query_filter")
+        state["saw_must_not_on_retry"] = bool(
+            flt
+            and flt.must_not
+            and any(c.key == "revoked_user_ids" for c in flt.must_not)
+        )
+        return orig_query(**kwargs)
+
+    store._client.get_collection = fake_get
+    store._client.create_payload_index = fake_create
+    store._client.query_points = fake_query
+
+    q = await embedder.embed_query("retried document")
+    res = await store.search(
+        vector=q, tenant_id="tenant-a", exclude_user_id="user-9", top_k=5
+    )
+    assert [r.document_id for r in res] == ["doc-a"]
+    assert state["queries"] == 2
+    assert state["created"] == 1
+    assert state["saw_must_not_on_retry"] is True
 
 
 async def test_existing_collection_gets_indexes_without_recreation(embedder, monkeypatch):

@@ -32,11 +32,16 @@ _T = TypeVar("_T")
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 logger = logging.getLogger("securerag.vector_store")
 
-# Filtered retrieval relies on these payload fields. Qdrant applies filters
-# correctly without indexes, but a keyword index keeps tenant-scoped queries
-# fast as the shared collection grows. Index creation is additive and
-# idempotent: collections and vectors are never recreated or deleted.
-PAYLOAD_INDEX_FIELDS = ("tenant_id", "collection_id", "document_id")
+# Filtered retrieval relies on these payload fields. Qdrant Cloud requires
+# keyword indexes for filtered fields (including ``revoked_user_ids`` used in
+# ``must_not`` ACL filters). Index creation is additive and idempotent:
+# collections and vectors are never recreated or deleted.
+PAYLOAD_INDEX_FIELDS = (
+    "tenant_id",
+    "collection_id",
+    "document_id",
+    "revoked_user_ids",
+)
 
 
 class VectorDimensionMismatchError(AppError):
@@ -116,6 +121,14 @@ def _is_transient_qdrant_error(exc: Exception) -> bool:
             httpx.TransportError,
         ),
     )
+
+
+def _is_missing_revocation_index_error(exc: Exception) -> bool:
+    """Return True when Qdrant rejects ``must_not`` on an unindexed ``revoked_user_ids``."""
+    if not isinstance(exc, UnexpectedResponse) or exc.status_code != 400:
+        return False
+    detail = f"{exc} {getattr(exc, 'content', b'')!r}".casefold()
+    return "revoked_user_ids" in detail and "index" in detail
 
 
 def _safe_metadata(payload: dict[str, Any]) -> dict[str, Any]:
@@ -200,6 +213,7 @@ class QdrantVectorStore:
         self._retry_delay = max(0.0, float(retry_delay))
         self._ensured: set[int] = set()
         self._existing_checked = False
+        self._revocation_index_ensured = False
 
     @property
     def collection_name(self) -> str:
@@ -307,23 +321,29 @@ class QdrantVectorStore:
             )
         )
 
-    def _ensure_revocation_index(self) -> None:
+    def _ensure_revocation_index(self) -> bool:
+        if self._revocation_index_ensured:
+            return True
         try:
             info = self._client.get_collection(self._collection)
             if "revoked_user_ids" in (info.payload_schema or {}):
-                return
+                self._revocation_index_ensured = True
+                return True
             self._client.create_payload_index(
                 collection_name=self._collection,
                 field_name="revoked_user_ids",
                 field_schema=models.PayloadSchemaType.KEYWORD,
                 wait=True,
             )
+            self._revocation_index_ensured = True
+            return True
         except Exception:
             logger.warning(
                 "Could not create Qdrant payload index revoked_user_ids on %s",
                 self._collection,
                 exc_info=True,
             )
+            return False
 
     # -------------------------------------------------------------- searching
     async def search(
@@ -339,6 +359,8 @@ class QdrantVectorStore:
     ) -> list[RetrievedChunk]:
         if not await asyncio.to_thread(self._collection_exists):
             return []  # nothing indexed yet
+        if exclude_user_id and not self._revocation_index_ensured:
+            await asyncio.to_thread(self._ensure_revocation_index)
         query_filter = build_tenant_filter(
             tenant_id,
             collection_id=collection_id,
@@ -346,17 +368,38 @@ class QdrantVectorStore:
             extra_filter=extra_filter,
             exclude_user_id=exclude_user_id,
         )
-        response = await asyncio.to_thread(
-            lambda: self._call_with_retry(
-                lambda: self._client.query_points(
-                    collection_name=self._collection,
-                    query=vector,
-                    limit=top_k,
-                    query_filter=query_filter,
-                    with_payload=True,
+        try:
+            response = await asyncio.to_thread(
+                lambda: self._call_with_retry(
+                    lambda: self._client.query_points(
+                        collection_name=self._collection,
+                        query=vector,
+                        limit=top_k,
+                        query_filter=query_filter,
+                        with_payload=True,
+                    )
                 )
             )
-        )
+        except Exception as exc:
+            if not (exclude_user_id and _is_missing_revocation_index_error(exc)):
+                raise
+            logger.warning(
+                "Qdrant missing revoked_user_ids payload index on %s; creating and retrying",
+                self._collection,
+            )
+            self._revocation_index_ensured = False
+            await asyncio.to_thread(self._ensure_revocation_index)
+            response = await asyncio.to_thread(
+                lambda: self._call_with_retry(
+                    lambda: self._client.query_points(
+                        collection_name=self._collection,
+                        query=vector,
+                        limit=top_k,
+                        query_filter=query_filter,
+                        with_payload=True,
+                    )
+                )
+            )
         results: list[RetrievedChunk] = []
         for point in response.points:
             payload = point.payload or {}
@@ -442,6 +485,8 @@ class QdrantVectorStore:
             return
         for field in PAYLOAD_INDEX_FIELDS:
             if field in existing:
+                if field == "revoked_user_ids":
+                    self._revocation_index_ensured = True
                 continue
             try:
                 self._client.create_payload_index(
@@ -450,6 +495,8 @@ class QdrantVectorStore:
                     field_schema=models.PayloadSchemaType.KEYWORD,
                     wait=True,
                 )
+                if field == "revoked_user_ids":
+                    self._revocation_index_ensured = True
             except Exception:
                 logger.warning(
                     "Could not create Qdrant payload index %s on %s",
