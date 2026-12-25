@@ -193,7 +193,12 @@ _CLAIM_STATUS_COUNT_RE = re.compile(
 
 
 def _matches_authorized_catalog(
-    claim_text: str, claim_terms: set[str], claim_nums: set[str], catalog_context: str
+    claim_text: str,
+    claim_terms: set[str],
+    claim_nums: set[str],
+    catalog_context: str,
+    *,
+    require_exact: bool = False,
 ) -> bool:
     """Return True only when a metadata claim is strictly supported by the catalog.
 
@@ -290,6 +295,7 @@ def _matches_authorized_catalog(
             "has",
             "have",
             "there",
+            "you",
             "in",
             "on",
             "at",
@@ -312,6 +318,8 @@ def _matches_authorized_catalog(
         return False
     if not non_meta and not claim_nums:
         return False
+    if require_exact:
+        return claim_terms.issubset(allowed_terms)
     coverage = len(claim_terms & allowed_terms) / len(claim_terms)
     return coverage >= 0.85
 
@@ -378,6 +386,30 @@ def verify_claim_against_chunks(
             cleve_status="INSUFFICIENT_EVIDENCE",
             verification_score=0.0,
             explanation="No authorized evidence chunks were retrieved to verify this claim.",
+            evidence_trust_status="VERIFIED",
+        )
+
+    # Pure uncited workspace metadata claims (e.g. "There are 7 documents in your
+    # collection.") are authoritative against the live DB catalog — noisy body
+    # chunks sharing filler words like "there"/"in" must never mark them CONTRADICTED.
+    if (
+        not markers
+        and catalog_context
+        and _matches_authorized_catalog(
+            stripped_no_markers,
+            claim_terms,
+            claim_nums,
+            catalog_context,
+            require_exact=True,
+        )
+    ):
+        return ClaimVerificationResult(
+            claim_index=claim_index,
+            claim_text=claim_text,
+            markers=[],
+            cleve_status="SUPPORTED",
+            verification_score=0.9,
+            explanation="Verified against authorized workspace document catalog metadata.",
             evidence_trust_status="VERIFIED",
         )
 

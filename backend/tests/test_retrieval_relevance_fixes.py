@@ -429,6 +429,60 @@ def test_cleve_rejects_misleading_catalog_counts_and_filename_numbers():
     assert policy_claim.cleve_status == "INSUFFICIENT_EVIDENCE"
 
 
+def test_cleve_catalog_count_not_contradicted_by_noisy_filler_word_chunk():
+    """Live regression: 'there'/'in' + unrelated number in body chunk must not refute catalog."""
+    catalog = (
+        "Total authorized documents: 7 (processing: 3, ready: 4).\n"
+        "- unit 3.pdf (type=pdf, status=processing, pages=0, collection=testing)\n"
+        "- omni paper.docx (type=docx, status=ready, pages=1, collection=testing)"
+    )
+    noisy_chunk = RetrievedChunk(
+        text="In 2024 there were several benchmarks evaluated in this study.",
+        score=0.35,
+        document_id="doc-omni",
+        chunk_id="c-omni",
+        filename="omni paper.docx",
+    )
+    exact_ok = verify_claim_against_chunks(
+        claim_index=1,
+        claim_text="There are 7 documents in your collection.",
+        markers=[],
+        chunks=[noisy_chunk],
+        catalog_context=catalog,
+    )
+    assert exact_ok.cleve_status == "SUPPORTED"
+
+    # Adding an unknown word ("secret") must NOT bypass chunk verification.
+    with_unknown = verify_claim_against_chunks(
+        claim_index=2,
+        claim_text="There are 7 secret documents in your collection.",
+        markers=[],
+        chunks=[noisy_chunk],
+        catalog_context=catalog,
+    )
+    assert with_unknown.cleve_status != "SUPPORTED"
+
+    # Wrong total count must still fail verification.
+    wrong_total = verify_claim_against_chunks(
+        claim_index=3,
+        claim_text="There are 5 documents in your collection.",
+        markers=[],
+        chunks=[noisy_chunk],
+        catalog_context=catalog,
+    )
+    assert wrong_total.cleve_status == "CONTRADICTED"
+
+    # Explicit [1] citation must still be checked against chunk [1].
+    cited = verify_claim_against_chunks(
+        claim_index=4,
+        claim_text="There are 7 documents in your collection [1].",
+        markers=[1],
+        chunks=[noisy_chunk],
+        catalog_context=catalog,
+    )
+    assert cited.cleve_status == "CONTRADICTED"
+
+
 async def test_reranker_no_short_substring_collision_and_keeps_strong_hits():
     reranker = HeuristicReranker()
     chunks = [
