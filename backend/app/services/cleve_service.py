@@ -424,45 +424,72 @@ def verify_claim_against_chunks(
         i for i in markers if 1 <= i <= len(chunks)
     ] or list(range(1, len(chunks) + 1))
 
-    scored_matches: list[tuple[int, float, set[str], bool]] = []
+    def _best_matching_sentence(chunk_text: str) -> tuple[str, float]:
+        """Return the sentence inside ``chunk_text`` with highest overlap to ``claim_terms``."""
+        sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(chunk_text or "") if s.strip()]
+        if len(sentences) <= 1:
+            t_set = _terms(chunk_text)
+            return chunk_text, len(claim_terms & t_set) / max(1, len(claim_terms))
+        best_s = chunk_text
+        best_s_cov = -1.0
+        for sent in sentences:
+            s_terms = _terms(sent)
+            s_cov = len(claim_terms & s_terms) / max(1, len(claim_terms))
+            if s_cov > best_s_cov:
+                best_s_cov = s_cov
+                best_s = sent
+        return best_s, max(0.0, best_s_cov)
+
+    scored_matches: list[tuple[int, float, set[str], bool, str]] = []
     for idx in range(1, len(chunks) + 1):
         chunk = chunks[idx - 1]
         chunk_terms = _terms(chunk.text)
         chunk_nums = _numbers(chunk.text)
         overlap = claim_terms & chunk_terms
         coverage = len(overlap) / max(1, len(claim_terms))
+        best_sent, best_sent_cov = _best_matching_sentence(chunk.text)
+        # Prefer sentence-level polarity and numbers when a single sentence
+        # closely matches the claim so adjacent conditional clauses (e.g.
+        # "No note for 1-2 days" vs "Mandatory note for 3+ days") do not
+        # falsely contradict one another inside the same chunk.
+        eval_text = best_sent if best_sent_cov >= 0.35 else chunk.text
+        eval_nums = _numbers(eval_text) if best_sent_cov >= 0.35 else chunk_nums
         num_mismatch = False
-        if claim_nums:
-            # All claim numbers must appear unless evidence explicitly gives an alternative
-            if not claim_nums.issubset(chunk_nums):
-                num_mismatch = True
+        if claim_nums and not claim_nums.issubset(eval_nums):
+            num_mismatch = True
 
         # Check polarity clash when topic overlap is meaningful
         polarity_clash = False
         if coverage >= 0.35:
             c_neg = bool(_NEGATION_RE.search(stripped_no_markers))
-            e_neg = bool(_NEGATION_RE.search(chunk.text))
+            e_neg = bool(_NEGATION_RE.search(eval_text))
             c_aff = bool(_AFFIRMATION_RE.search(stripped_no_markers))
-            e_aff = bool(_AFFIRMATION_RE.search(chunk.text))
+            e_aff = bool(_AFFIRMATION_RE.search(eval_text))
             if (c_neg and not e_neg and e_aff) or (c_aff and not c_neg and e_neg):
                 polarity_clash = True
 
         # Heuristic conflict signal: explicit number conflict on shared topic
         numeric_contradiction = False
-        if coverage >= 0.4 and claim_nums and chunk_nums and not claim_nums.issubset(chunk_nums):
+        if coverage >= 0.4 and claim_nums and eval_nums and not claim_nums.issubset(eval_nums):
             numeric_contradiction = True
 
         scored_matches.append(
-            (idx, coverage, overlap, polarity_clash or numeric_contradiction or num_mismatch)
+            (
+                idx,
+                coverage,
+                overlap,
+                polarity_clash or numeric_contradiction or num_mismatch,
+                eval_text,
+            )
         )
 
     # Best cited or overall matching chunk
     cited_matches = [m for m in scored_matches if m[0] in prioritized_indices]
-    best_idx, best_cov, _, _ = max(
+    best_idx, best_cov, _, _, _ = max(
         cited_matches or scored_matches, key=lambda item: item[1]
     )
     supporting_indices = [
-        idx for idx, cov, _, _ in scored_matches if cov >= max(0.25, support_threshold * 0.65)
+        idx for idx, cov, _, _, _ in scored_matches if cov >= max(0.25, support_threshold * 0.65)
     ]
     if not supporting_indices and best_cov > 0.15:
         supporting_indices = [best_idx]
@@ -482,14 +509,19 @@ def verify_claim_against_chunks(
     topic_disagreement = any(
         len(context_quant_by_topic.get(cq.topic_key, set())) > 1 for cq in claim_quant
     )
-    high_overlap_chunks = [
-        chunks[idx - 1]
-        for idx, cov, _, _ in scored_matches
-        if cov >= 0.45
+    # Compare numbers across top-matching chunks at the same topic specificity
+    # so a partial neighbor (e.g. annual leave missing "sick") never triggers a
+    # fake disagreement against an exact match (sick leave).
+    max_cov_overall = max((cov for _, cov, _, _, _ in scored_matches), default=0.0)
+    peer_threshold = max(0.6, max_cov_overall - 0.05) if max_cov_overall >= 0.85 else 0.45
+    high_overlap_evals = [
+        eval_text
+        for _, cov, _, _, eval_text in scored_matches
+        if cov >= peer_threshold
     ]
-    if len(high_overlap_chunks) >= 2:
+    if len(high_overlap_evals) >= 2:
         chunk_num_sets = {
-            frozenset(_numbers(ch.text)) for ch in high_overlap_chunks if _numbers(ch.text)
+            frozenset(_numbers(et)) for et in high_overlap_evals if _numbers(et)
         }
         if len(chunk_num_sets) > 1:
             topic_disagreement = True
@@ -509,15 +541,20 @@ def verify_claim_against_chunks(
             supporting_chunk_indices=supporting_indices or [best_idx],
         )
 
-    # 2. Direct contradiction check (opposite polarity or conflicting numeric value)
-    for idx, cov, _, mismatch in scored_matches:
-        if cov >= 0.4 and mismatch:
+    # 2. Direct contradiction check (opposite polarity or conflicting numeric value).
+    # Scope to cited chunk(s) when markers are given and to peers matching the
+    # same topic specificity so a less-specific neighbor (e.g. annual leave missing
+    # "sick") never contradicts a verbatim match from the cited source.
+    contradiction_candidates = cited_matches or scored_matches
+    min_contra_cov = max(0.4, peer_threshold) if not markers else 0.4
+    for idx, cov, _, mismatch, eval_text in contradiction_candidates:
+        if cov >= min_contra_cov and mismatch:
             chunk = chunks[idx - 1]
             c_neg = bool(_NEGATION_RE.search(stripped_no_markers))
-            e_neg = bool(_NEGATION_RE.search(chunk.text))
-            e_aff = bool(_AFFIRMATION_RE.search(chunk.text))
+            e_neg = bool(_NEGATION_RE.search(eval_text))
+            e_aff = bool(_AFFIRMATION_RE.search(eval_text))
             c_aff = bool(_AFFIRMATION_RE.search(stripped_no_markers))
-            e_nums = _numbers(chunk.text)
+            e_nums = _numbers(eval_text)
             if (c_neg != e_neg and (e_aff or c_aff)) or (
                 claim_nums and e_nums and not claim_nums.issubset(e_nums)
             ):

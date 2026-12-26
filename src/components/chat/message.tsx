@@ -184,8 +184,9 @@ export const Message = React.memo(function Message({
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
               <span>
-                Evidence changed: access to {message.revokedCitationCount ?? 1} supporting
-                source(s) was revoked. Revalidate claims against currently authorized evidence.
+                {(message.revokedCitationCount ?? 0) > 0
+                  ? `Evidence changed: access to ${message.revokedCitationCount} supporting source(s) was revoked. Revalidate claims against currently authorized evidence.`
+                  : "Evidence changed: supporting document version or trust status changed. Revalidate claims against currently authorized evidence."}
               </span>
             </div>
             {onRevalidate ? (

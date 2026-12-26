@@ -324,7 +324,7 @@ class KbpdeService:
                 ).scalar_one()
             )
             burst_thresh = int(getattr(self.settings, "kbpde_burst_upload_threshold", 6))
-            if recent_uploads >= burst_thresh and uploader_role not in {"owner", "admin"}:
+            if recent_uploads >= burst_thresh and uploader_role.lower() not in {"owner", "admin"}:
                 signals.append(
                     SignalCandidate(
                         signal_type="SOURCE_VELOCITY_ANOMALY",
@@ -603,10 +603,15 @@ class KbpdeService:
             other_text = "\n".join(entry["texts"])
             lex_sim = jaccard_similarity(joined_candidate_text, other_text)
             cos_sim = trigram_cosine_similarity(joined_candidate_text, other_text)
-            sim = max(lex_sim, cos_sim)
-            if sim >= near_dup_threshold:
+            # Require meaningful word overlap alongside trigram cosine so distinct
+            # prose documents sharing common English trigrams never trigger false
+            # near-duplicate flags (altered copies comfortably clear lex_sim >= 0.45).
+            if lex_sim >= near_dup_threshold or (
+                cos_sim >= near_dup_threshold and lex_sim >= 0.45
+            ):
+                sim = max(lex_sim, cos_sim)
                 near_dup_docs.add(ex_doc_id)
-                is_embedding_match = cos_sim > lex_sim and lex_sim < near_dup_threshold
+                is_embedding_match = lex_sim < near_dup_threshold
                 signals.append(
                     SignalCandidate(
                         signal_type="EMBEDDING_NEAR_DUPLICATE"
@@ -642,7 +647,9 @@ class KbpdeService:
                     if not tkey.startswith(unit_prefix):
                         continue
                     other_terms = set(tkey.split(":", 1)[1].split("_"))
-                    if len(cand_terms & other_terms) >= 2:
+                    overlap = cand_terms & other_terms
+                    union_size = len(cand_terms | other_terms) or 1
+                    if len(overlap) >= 3 and (len(overlap) / union_size) >= 0.6:
                         matches = items
                         break
 

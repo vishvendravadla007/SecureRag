@@ -542,3 +542,69 @@ async def test_kbpde_analysis_failure_recovery_audit_and_performance(kbpde_app, 
             assert len(provs) == 3  # initial + 2 rescans
             assert len(asses) == 3
             assert isinstance(conflicts, list)
+
+
+async def test_kbpde_clean_distinct_policies_uploaded_by_owner_stay_verified(kbpde_app):
+    """Live regression: distinct HR/payroll policies uploaded by OWNER must not false-flag."""
+    policies = [
+        (
+            "01-annual-leave-policy.txt",
+            b"Full-time employees receive 20 paid annual leave days per calendar year "
+            b"(accrued at 1.67 days per month). Employees who complete 5 years of continuous "
+            b"service receive 25 paid annual leave days per calendar year.",
+        ),
+        (
+            "02-sick-leave-policy.txt",
+            b"All full-time employees receive 12 paid sick leave days per calendar year. "
+            b"No medical certificate is required for absences of 1 to 2 consecutive working days. "
+            b"A licensed physician note is mandatory for sick leave lasting 3 or more days.",
+        ),
+        (
+            "03-parental-leave-policy.txt",
+            b"Primary caregivers receive 16 consecutive weeks of parental leave paid at 100% "
+            b"of base salary. Secondary caregivers receive 6 weeks paid at 100% of base salary.",
+        ),
+        (
+            "04-bereavement-leave.txt",
+            b"Immediate family bereavement provides 5 paid working days per occurrence. "
+            b"Extended family bereavement provides 2 paid working days per occurrence.",
+        ),
+        (
+            "05-sabbatical-leave-policy.txt",
+            b"After 3 years of continuous service, employees may request up to 4 weeks of unpaid "
+            b"sabbatical leave. After 7 years of continuous service, employees qualify for an "
+            b"8-week sabbatical paid at 50% of base salary.",
+        ),
+        (
+            "06-public-holidays.txt",
+            b"The company observes 10 fixed regional public holidays per calendar year plus "
+            b"2 floating cultural holiday days with 7 days advance notice.",
+        ),
+        (
+            "08-payroll-schedule.txt",
+            b"Salaried employees are paid bi-weekly every second Friday. Full-time employees "
+            b"are automatically enrolled in the 401(k) retirement plan at 6% of gross pay "
+            b"after 30 days.",
+        ),
+    ]
+    async with make_client(kbpde_app) as owner_client:
+        owner = await register(
+            owner_client, name="PolicyOwner", email="policy-owner@example.com", org="PolOrg"
+        )
+        col = await create_collection(owner_client, owner, name="Synthetic Policies")
+        for fname, body in policies:
+            doc = await _upload(
+                owner_client,
+                owner,
+                collection_id=col["id"],
+                filename=fname,
+                content=body,
+            )
+            assert doc["securityStatus"] == "VERIFIED", (fname, doc)
+            assert doc["riskScore"] < 20, (fname, doc)
+        conflicts_res = await owner_client.get(
+            "/api/v1/security/kb/conflicts", headers=auth(owner)
+        )
+        assert conflicts_res.status_code == 200
+        open_conflicts = [c for c in conflicts_res.json() if c["reviewStatus"] == "OPEN"]
+        assert open_conflicts == []

@@ -1461,11 +1461,18 @@ class ReleLineageService:
                         safe_parts.append(
                             "[Claim unavailable: access to supporting evidence was revoked; "
                             "revalidation required.]"
+                            if revoked_doc_ids
+                            else "[Claim requires revalidation: supporting document version or "
+                            "trust status changed.]"
                         )
                     elif effective_status == "UNSUPPORTED":
                         safe_parts.append(
                             cl.revalidated_text
-                            or "[Claim unsupported after evidence revocation.]"
+                            or (
+                                "[Claim unsupported after evidence revocation.]"
+                                if revoked_doc_ids
+                                else "[Claim unsupported by currently authorized evidence.]"
+                            )
                         )
                     elif effective_status == "REVOKED_EVIDENCE":
                         revalidation_needed = True

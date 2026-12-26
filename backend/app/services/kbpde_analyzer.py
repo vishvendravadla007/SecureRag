@@ -65,6 +65,43 @@ _STOPWORDS = frozenset(
         "can",
         "all",
         "any",
+        "an",
+        "as",
+        "at",
+        "by",
+        "in",
+        "is",
+        "of",
+        "on",
+        "or",
+        "to",
+        "after",
+        "before",
+        "between",
+        "during",
+        "each",
+        "into",
+        "less",
+        "may",
+        "more",
+        "most",
+        "least",
+        "must",
+        "over",
+        "than",
+        "when",
+        "where",
+        "which",
+        "who",
+        "within",
+        "automatically",
+        "continuous",
+        "employee",
+        "employees",
+        "enrolled",
+        "full",
+        "receive",
+        "time",
         "company",
         "organization",
         "policy",
@@ -172,7 +209,7 @@ def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
 
 
-def trigram_cosine_similarity(text_a: str, text_b: str, *, dims: int = 128) -> float:
+def trigram_cosine_similarity(text_a: str, text_b: str, *, dims: int = 2048) -> float:
     """Deterministic hashed character-trigram TF cosine similarity (no external RPC)."""
     def _embed(raw: str) -> list[float]:
         cleaned = " ".join(tokenize_words(raw))

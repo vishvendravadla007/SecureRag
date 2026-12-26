@@ -282,3 +282,61 @@ async def test_live_message_verification_and_revocation_integration(cleve_app, m
         assert rev_body["revalidationRequired"] is True
         assert rev_body["claims"][0]["cleveStatus"] == "INSUFFICIENT_EVIDENCE"
         assert rev_body["claims"][0]["supportingDocumentIds"] == []
+
+
+def test_cleve_sentence_level_polarity_and_cross_leave_specificity():
+    """Live regression: adjacent conditional bullets must not self-contradict."""
+    sick_chunk = RetrievedChunk(
+        text=(
+            "All full-time employees receive 12 paid sick leave days per calendar year, "
+            "credited on January 1. "
+            "No medical certificate is required for absences of 1 to 2 consecutive working days. "
+            "A licensed physician's note (medical certificate) is mandatory for sick leave "
+            "lasting 3 or more consecutive working days."
+        ),
+        score=0.92,
+        document_id=str(uuid.uuid4()),
+        chunk_id="sick-1",
+        filename="02-sick-leave-policy.txt",
+    )
+    annual_chunk = RetrievedChunk(
+        text=(
+            "Full-time employees receive 20 paid annual leave days per calendar year. "
+            "Requests of 4 or more consecutive days require 14 calendar days advance notice."
+        ),
+        score=0.70,
+        document_id=str(uuid.uuid4()),
+        chunk_id="annual-1",
+        filename="01-annual-leave-policy.txt",
+    )
+
+    c1 = verify_claim_against_chunks(
+        claim_index=1,
+        claim_text="Full-time employees receive 12 paid sick leave days per calendar year [1].",
+        markers=[1],
+        chunks=[sick_chunk, annual_chunk],
+    )
+    assert c1.cleve_status == "SUPPORTED", c1
+
+    c2 = verify_claim_against_chunks(
+        claim_index=2,
+        claim_text=(
+            "A licensed physician's note is mandatory for sick leave lasting 3 or more "
+            "consecutive working days [1]."
+        ),
+        markers=[1],
+        chunks=[sick_chunk, annual_chunk],
+    )
+    assert c2.cleve_status == "SUPPORTED", c2
+
+    # Claiming the opposite polarity for 3+ days MUST still be contradicted.
+    wrong = verify_claim_against_chunks(
+        claim_index=3,
+        claim_text=(
+            "No medical certificate is required for sick leave lasting 3 or more "
+            "consecutive working days [1]."
+        ),
+        markers=[1],
+        chunks=[sick_chunk],
+    )
+    assert wrong.cleve_status == "CONTRADICTED", wrong
